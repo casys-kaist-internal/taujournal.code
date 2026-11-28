@@ -54,6 +54,9 @@ case "$VARIANT" in
   odirect)  # as run_main.sh: MySQL O_DIRECT, buffer pool 75% of TAU_MEM_GB
     [[ "$MODE" == "mysql" ]] || { echo "❌ VARIANT=odirect is for mysql"; exit 1; }
     MY_FLUSH_METHOD=O_DIRECT; MY_BUFFER_POOL_SIZE=$(( TAU_MEM_GB * 3 / 4 ))G ;;
+  odirect16)  # as run_main.sh: MySQL O_DIRECT with the fixed 25% buffer pool
+    [[ "$MODE" == "mysql" ]] || { echo "❌ VARIANT=odirect16 is for mysql"; exit 1; }
+    MY_FLUSH_METHOD=O_DIRECT ;;
   walcomp)  # as run_main.sh: PG wal_compression=lz4 with pg_install_lz4
     [[ "$MODE" == "postgres" ]] || { echo "❌ VARIANT=walcomp is for postgres"; exit 1; }
     PG_BIN="$TAUFS_BENCH_WS/pg_install_lz4/bin"; PG_WAL_COMPRESSION=lz4

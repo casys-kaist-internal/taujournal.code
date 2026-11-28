@@ -113,6 +113,10 @@ case "$VARIANT" in
             # of TAU_MEM_GB (48 GB on libra09) instead of 25%
     [[ "$DBMS" == "mysql" ]] || { echo "❌ VARIANT=odirect is for mysql"; exit 1; }
     MY_FLUSH_METHOD=O_DIRECT; MY_BUFFER_POOL_SIZE=$(( TAU_MEM_GB * 3 / 4 ))G ;;
+  odirect16)  # as odirect, but the buffer pool keeps the fixed 25% of TAU_MEM_GB (16 GB on
+              # libra09), so O_DIRECT and fsync are compared at the same memory (2026-11-28)
+    [[ "$DBMS" == "mysql" ]] || { echo "❌ VARIANT=odirect16 is for mysql"; exit 1; }
+    MY_FLUSH_METHOD=O_DIRECT ;;
   walcomp)  # EVAL_PLAN §2.2 reference point: PG wal_compression=lz4 (an FPW mitigation),
             # with the same PG source built --with-lz4 into pg_install_lz4 (install_postgres.sh)
     [[ "$DBMS" == "postgres" ]] || { echo "❌ VARIANT=walcomp is for postgres"; exit 1; }
