@@ -23,8 +23,8 @@ DRY=1 bash bench/suite/fast_correct.sh          # plan only: checks the kernels,
 
 | item | what | lane | time | owner |
 |---|---|---|---:|---|
-| FC1 | tautest, the #403 set: split, revoke, freetags, epoch free-*, trunc-reuse, trunc-race, crash, torn, stress; from v1.1 also killwrite and shortcopy | P | ~95 min | develop |
-| FC2 | tautest, the lockdep set (`KDIR_LOCKDEP`); from v1.1 also killwrite | P | ~33 min | develop |
+| FC1 | tautest, the #403 set: split, revoke, freetags, epoch free-*, trunc-reuse, trunc-race, crash, torn, stress; from v1.1 also killwrite and shortcopy; from #405 also renamesync | P | ~105 min | develop |
+| FC2 | tautest, the lockdep set (`KDIR_LOCKDEP`); from v1.1 also killwrite; from #405 also renamesync | P | ~44 min | develop |
 | FC7 | DB counters: PostgreSQL and MySQL, 120 s × τ-EXT4 and τ-XFS; atoz_twotx, act_flush, act_dirty must be 0 | P | ~20 min | develop |
 | FC3 | CrashMonkey seq-1 | F | ~12 min | develop |
 | FC4 | Torner: the §6.2 table's main cells (7 workloads = 8 rows, quiet and busy) on τ-EXT4 and τ-XFS at a fifth of the state budget, plus the record_fua_only-fds control, which must fail | F | ~70 min | root |
@@ -99,6 +99,8 @@ For **beta** the run uses the #401 pins (fccc4abd), whose τ code is #400's. The
 - FC6's truncate home write (B1, #403).
 
 killwrite (FC1, FC2 from v1.1) fails on beta and v1.0 (bug.md #81, fixed in #404): race on both file systems, uffd on ext4 (XFS's iomap pre-faults the source). Both expected lists name those cases.
+
+renamesync (FC1, FC2 from #405) fails on beta, v1.0 and v1.1 (bug.md #82, fixed in #405, 04a6e6ea): every case on both file systems loses the rename (seen on tau-404, 11-28). The three expected lists name them.
 
 ## Judging a finished run again (`REEVAL`)
 

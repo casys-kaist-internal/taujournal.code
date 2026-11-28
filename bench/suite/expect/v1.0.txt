@@ -8,3 +8,7 @@ FC1 killwrite/race/ext4   bug.md #81, as above. #403: 20 of 30 rounds torn
 FC2 L-killwrite/race/xfs  bug.md #81, in the lockdep set
 FC2 L-killwrite/uffd/ext4 bug.md #81, in the lockdep set
 FC2 L-killwrite/race/ext4 bug.md #81, in the lockdep set
+FC1 renamesync/*/xfs     bug.md #82: a dir rename after a commit no fsync made (unaligned zero / punch / truncate, journald, sync_file_range) is not carried by the file's next fsync; fixed by 04a6e6ea (#405). tau-404 (r82 control, 11-28): all 7 cases lose the rename, data intact
+FC1 renamesync/*/ext4    bug.md #82, as above (the CrashMonkey seq-2 28 are this shape on ext4)
+FC2 L-renamesync/*/xfs   bug.md #82, in the lockdep set
+FC2 L-renamesync/*/ext4  bug.md #82, in the lockdep set

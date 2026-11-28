@@ -1,7 +1,8 @@
 #!/bin/bash
 # FC2: lockdep kernel over the paths the 11-15 batch changed (b403 L-*): split twotx /
 # onetx / inplace, activation flush, frees with pending tags, frees after a publish,
-# truncate races, revoke, a write SIGKILLed part way (#81). The splat check is
+# truncate races, revoke, a write SIGKILLed part way (#81), a dir rename after a commit no
+# fsync made (#82). The splat check is
 # fast_correct.sh's, over logs.list; each test also gets <test>/debug_locks (every boot
 # started lockdep, none turned it off) and the check boot fc2/boot/debug_locks
 # (debug_locks 1 in /proc/lockdep_stats).
@@ -20,6 +21,7 @@ fc_run L-epoch-free 2400 ./epoch-test.sh both free-punch,free-trunc,free-punch-j
 fc_run L-trunc-race  900 ./trunc-race-test.sh both 60
 fc_run L-revoke     1800 ./revoke-test.sh both all 1
 fc_run L-killwrite   900 ./killwrite-test.sh both 50
-[ "$FC_DRY" = 1 ] && { echo "ESTIMATE_MIN 33" >> "$FC_OUT/plan.txt"; exit 0; }
+fc_run L-renamesync 1500 ./renamesync-test.sh both
+[ "$FC_DRY" = 1 ] && { echo "ESTIMATE_MIN 44" >> "$FC_OUT/plan.txt"; exit 0; }
 vm_kill 9>&-
 exit 0

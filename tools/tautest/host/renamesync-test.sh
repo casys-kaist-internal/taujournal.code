@@ -49,7 +49,7 @@ for fs in $FSLIST; do
 			[ $v = LOST ] && summary+="$tag: rename lost, as it must be without the fix\n" ||
 				{ summary+="$tag: $v -- the control did not lose the rename\n"; rc=1; }
 		else
-			summary+="$tag: $v\n"
+			[ $v = LOST ] && summary+="$tag: FAIL (rename lost)\n" || summary+="$tag: $v\n"
 			[ $v = PASS ] || rc=1
 		fi
 	done

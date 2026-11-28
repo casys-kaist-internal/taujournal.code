@@ -1,4 +1,8 @@
 # Expected FAILs of version v1.1 (working name): kernel new_main f01f7633 (#404 code; docs
 # 547b50ba), pinned at /mnt/tau_backup/torner/kernels/tau-404 (probe #404) and tau-404-lockdep
-# (lockdep #59). None.
+# (lockdep #59). None when it ran; renamesync (added for #405) fails on it, seen on tau-404 on 11-28 (r82).
 # Format: <item> <case glob> <reason>
+FC1 renamesync/*/xfs     bug.md #82: a dir rename after a commit no fsync made (unaligned zero / punch / truncate, journald, sync_file_range) is not carried by the file's next fsync; fixed by 04a6e6ea (#405). tau-404 (r82 control, 11-28): all 7 cases lose the rename, data intact
+FC1 renamesync/*/ext4    bug.md #82, as above (the CrashMonkey seq-2 28 are this shape on ext4)
+FC2 L-renamesync/*/xfs   bug.md #82, in the lockdep set
+FC2 L-renamesync/*/ext4  bug.md #82, in the lockdep set
