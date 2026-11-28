@@ -20,6 +20,10 @@
 #   falloc     8 KiB pages into a fallocate'd file (conversions)
 #   subappend  100 B appends inside the last block (size-only commits)
 #   overwrite  8 KiB pages rewritten in place (no host log force)
+#   zero       8 KiB pages written without tau, then each zeroed
+#              (FALLOC_FL_ZERO_RANGE) and rewritten through tau: ext4 keeps the
+#              blocks, unwritten, and the write goes home over the old data --
+#              old, zero or new, never half (kernel bug.md #83)
 #   cpappend   append, journaled (tau_home 0), with a pause after each fsync: the
 #              previous tx is checkpointed before the next commit, whose record
 #              moves the tail past its home writes (bug.md #56)
@@ -111,7 +115,7 @@ cd "$(dirname "$0")" || exit 1
 
 FS=${1:-}; CASE=${2:-}; N=${3:-24}
 case "$FS" in ext4|xfs) ;; *) die "usage: $0 <ext4|xfs> <case> [fsyncs]" ;; esac
-case "$CASE" in append|falloc|subappend|overwrite|reuse|unlink|truncate|cpappend|cpsub|fsoverwrite|fscpover|mapsplit|fsmapsplit|mapappend|maplog|logappend|inoreuse) ;; *) die "unknown case '$CASE'" ;; esac
+case "$CASE" in append|falloc|subappend|overwrite|zero|reuse|unlink|truncate|cpappend|cpsub|fsoverwrite|fscpover|mapsplit|fsmapsplit|mapappend|maplog|logappend|inoreuse) ;; *) die "unknown case '$CASE'" ;; esac
 case "$CASE" in	# a journal of two map blocks: one big write, or the log wrapping
 mapsplit|fsmapsplit|mapappend) GEOM=split ;;
 maplog|logappend) GEOM=log ;;
@@ -228,6 +232,7 @@ sudo sh -c "echo 0 > $P/tau_probe_seg_reused" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_maplog_wait" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_maplog_snapshot" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_jwrite_record; echo 0 > $P/tau_probe_record_noflush" 2>/dev/null
+sudo sh -c "echo 0 > $P/tau_probe_home_blocks; echo 0 > $P/tau_probe_zero_sync" 2>/dev/null
 MNT_DEV=/dev/mapper/fo
 TAU_DEV=$MNT_DEV mkfs_mount "$FS"
 
@@ -326,6 +331,17 @@ if case == 'maplog':
             time.sleep(gap)	# journald's round writes the map blocks
     mark('end')
     sys.exit()
+if case == 'zero':		# not tau: home, with no copy in the journal
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long)
+    def zero_range(fd, off, length):
+        if libc.fallocate(fd, 0x10, off, length):
+            raise OSError(ctypes.get_errno(), 'fallocate ZERO_RANGE')
+    with open(path, 'wb') as f:
+        f.write(b''.join(page(j + 1, 0) for j in range(32)))
+        f.flush()
+        os.fsync(f.fileno())
 fd = os.open(path, os.O_RDWR | os.O_CREAT | 0o40000000, 0o644)
 if pre:		# not tau: its fsync commits the host's running tx
     pfd = os.open(path + '.plain', os.O_RDWR | os.O_CREAT, 0o644)
@@ -432,6 +448,8 @@ for k in range(1, n + 1):
     if case == 'subappend':
         os.pwrite(fd, bytes([0x40 + k % 60]) * 100, 100 * k)
     else:
+        if case == 'zero':
+            zero_range(fd, (k - 1) * 8192, 8192)
         os.pwrite(fd, page(k, 1), (k - 1) * 8192)
     if pre:
         os.utime(path)		# the timestamps logged now ...
@@ -497,6 +515,8 @@ snaps=$(cat $P/tau_probe_maplog_snapshot 2>/dev/null)
 mlwait=$(cat $P/tau_probe_maplog_wait 2>/dev/null)
 records=$(cat $P/tau_probe_jwrite_record 2>/dev/null)
 noflush=$(cat $P/tau_probe_record_noflush 2>/dev/null)
+homes=$(cat $P/tau_probe_home_blocks 2>/dev/null)
+zsync=$(cat $P/tau_probe_zero_sync 2>/dev/null)
 sudo umount "$TAU_MNT"
 sudo dmsetup remove fo || die "dmsetup remove"
 echo 0 | sudo tee $P/tau_record_fua_only >/dev/null
@@ -531,6 +551,14 @@ case "$CASE" in fsmapsplit|mapappend)
 		exit 3
 	fi ;;
 esac
+if [ "$CASE" = zero ]; then
+	echo "== zero: blocks written home: ${homes:-?}, zero ranges that committed the host log: ${zsync:-? (not in this kernel)} =="
+	if [ "${homes:-0}" -lt $((N * 2)) ]; then
+		echo "RESULT: INCONCLUSIVE (the rewrites did not go home)"
+		cleanup
+		exit 3
+	fi
+fi
 if [ "$CASE" = inoreuse ]; then
 	read -r ino1 ino2 < /tmp/fo-inoreuse
 	echo "== inoreuse: file 1 was ino $ino1, file 2 is ino $ino2 =="
@@ -806,6 +834,8 @@ else:
         blk = data[j*P:(j+1)*P]
         if j < n and blk == page(j + 1, 1) and m == j:
             m = j + 1
+        elif case == 'zero' and j == m and blk == b'\0' * P:
+            pass		# zeroed, its write not there
         elif blk != old(j):
             ok = False
 if not ok:

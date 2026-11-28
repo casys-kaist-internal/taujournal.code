@@ -1396,7 +1396,10 @@ lost one plain write of that flush's interval (single-drop: a volatile cache
 may lose any of them; `FO_DROP=0` skips these). Each write is followed by
 fdatasync, except in the `fs*` cases (fsync(2), below). Cases: `append`
 (allocating commits), `falloc` (conversions), `subappend` (size-only commits),
-`overwrite` (no host log force), `cpappend` and `cpsub` (append, journaled with
+`overwrite` (no host log force), `zero` (pages written without tau, then each
+zeroed with `FALLOC_FL_ZERO_RANGE` and rewritten through tau: ext4 keeps the
+blocks, unwritten, and the rewrite goes home over the old data -- each page old,
+zero or new, never half; kernel bug.md #83), `cpappend` and `cpsub` (append, journaled with
 `tau_home 0`, and subappend, each with a pause after every fsync: the previous
 tx is checkpointed before the next commit, whose record moves the tail past its
 home writes -- the shape of taudocs/bug.md #56; `FO_GAP`, default 0.3 s),
