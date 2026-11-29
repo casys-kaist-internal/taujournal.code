@@ -42,7 +42,8 @@ COLS = ["exp", "config", "op", "threads", "files", "fdatasync_n", "dist", "rep",
         "sync_n", "elapsed_s", "elapsed_total_s", "dev_write_bytes", "io_bytes", "tau_fds",
         "tau_used_max_mb", "tau_running_max",
         "write_files", "cpu_proc_us_per_page", "cpu_host_us_per_page", "host_busy_pct", "slab_mb",
-        "sunreclaim_mb", "tau_full_s", "pin"]
+        "sunreclaim_mb", "tau_full_s", "pin", "probe_wr_inplace", "probe_wr_all", "probe_inplace_ratio",
+        "probe_home_ratio"]
 ORDER = ["EXT4_Raw", "XFS_Raw", "EXT4_App", "XFS_App", "EXT4_Data", "ZFS", "tau-EXT4", "tau-XFS"]
 EXPS = ["e1", "e2", "sync1", "zoned", "bytes", "gate", "kcheck", "r1"]
 OPS = ["overwrite", "prealloc", "hole", "append"]
@@ -175,6 +176,37 @@ def dev_cols(r, inf, io_bytes):
             r["dev_bytes_per_16k"] = "%.1f" % ((d2 - base) * 512 / io_bytes * 16)
 
 
+def probe_cols(r, prefix):
+    """run_fio.sh TAU_PROBES=1 (CONFIG_TAU_PROBE_TORN builds): the counters' change from the run's start to after
+    its umount (<prefix>.probes). libra08:develop, 11-29: write path, in place = wr_inplace / (wr_fastpath +
+    wr_slowpath); disk path (append) = home_blocks / (home_blocks + jwrite_blocks - jwrite_desc)"""
+    p = Path(prefix + ".probes")
+    if not p.exists():
+        return
+    snap, cur = {}, None
+    for line in p.read_text(errors="replace").splitlines():
+        if line.startswith("== "):
+            cur = line.split()[1]
+            snap[cur] = {}
+        elif cur and line.startswith("tau_probe_"):
+            k, _, v = line.partition(" ")
+            try:
+                snap[cur][k[len("tau_probe_"):]] = int(v)
+            except ValueError:
+                pass
+    b, e = snap.get("begin", {}), snap.get("end", {})
+    d = {k: e[k] - b.get(k, 0) for k in e}
+    if "wr_inplace" in d:
+        allw = d.get("wr_fastpath", 0) + d.get("wr_slowpath", 0)
+        r["probe_wr_inplace"], r["probe_wr_all"] = str(d["wr_inplace"]), str(allw)
+        if allw:
+            r["probe_inplace_ratio"] = "%.4f" % (d["wr_inplace"] / allw)
+    if "home_blocks" in d and "jwrite_blocks" in d:
+        den = d["home_blocks"] + d["jwrite_blocks"] - d.get("jwrite_desc", 0)
+        if den:
+            r["probe_home_ratio"] = "%.4f" % (d["home_blocks"] / den)
+
+
 def ramp_s(prefix):
     """the job's ramp_time (s), 0 without one"""
     p = Path(prefix + ".fio")
@@ -186,6 +218,7 @@ def tau_cols(r, prefix):
     inf = info(prefix)
     r["tau_fds"] = inf.get("tau_fds", "")
     r["pin"] = inf.get("pin", "")
+    probe_cols(r, prefix)
     tl = tau_lines(prefix)
     if tl:
         r["tau_used_max_mb"] = str(max(x[1] for x in tl))
