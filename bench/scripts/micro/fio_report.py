@@ -42,7 +42,7 @@ COLS = ["exp", "config", "op", "threads", "files", "fdatasync_n", "dist", "rep",
         "sync_n", "elapsed_s", "elapsed_total_s", "dev_write_bytes", "io_bytes", "tau_fds",
         "tau_used_max_mb", "tau_running_max",
         "write_files", "cpu_proc_us_per_page", "cpu_host_us_per_page", "host_busy_pct", "slab_mb",
-        "sunreclaim_mb"]
+        "sunreclaim_mb", "tau_full_s", "pin"]
 ORDER = ["EXT4_Raw", "XFS_Raw", "EXT4_App", "XFS_App", "EXT4_Data", "ZFS", "tau-EXT4", "tau-XFS"]
 EXPS = ["e1", "e2", "sync1", "zoned", "bytes", "gate", "kcheck", "r1"]
 OPS = ["overwrite", "prealloc", "hole", "append"]
@@ -175,12 +175,26 @@ def dev_cols(r, inf, io_bytes):
             r["dev_bytes_per_16k"] = "%.1f" % ((d2 - base) * 512 / io_bytes * 16)
 
 
+def ramp_s(prefix):
+    """the job's ramp_time (s), 0 without one"""
+    p = Path(prefix + ".fio")
+    m = re.search(r"^ramp_time=(\d+)", p.read_text(), re.M) if p.exists() else None
+    return int(m.group(1)) if m else 0
+
+
 def tau_cols(r, prefix):
-    r["tau_fds"] = info(prefix).get("tau_fds", "")
+    inf = info(prefix)
+    r["tau_fds"] = inf.get("tau_fds", "")
+    r["pin"] = inf.get("pin", "")
     tl = tau_lines(prefix)
     if tl:
         r["tau_used_max_mb"] = str(max(x[1] for x in tl))
         r["tau_running_max"] = str(max(x[3] for x in tl))
+        # tau_full_s: the first Tau_Daemon line (every 15 s) at 99% of the journal's total,
+        # in seconds into the measured window (after the ramp); empty if it never filled
+        full = [x for x in tl if x[2] and x[1] >= x[2] * 0.99]
+        if full:
+            r["tau_full_s"] = "%.0f" % (full[0][0] - ramp_s(prefix))
 
 
 def header():

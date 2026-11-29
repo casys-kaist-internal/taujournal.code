@@ -123,6 +123,38 @@ if [[ " $EXPS " == *" r1 "* ]]; then
   r1_max=$(for f in $R1_FILES $(for c in $R1_OPEN; do echo "${c%%:*}"; done); do echo "$f"; done | sort -n | tail -1)
   (( $(ulimit -n) > r1_max + 1024 )) || { echo "❌ r1 opens $r1_max files, but the open-file limit is $(ulimit -n)"; exit 1; }
 fi
+# PIN_T1=1 (opt-in, the final-kernel list of 2026-11-29): every T = 1 run gets the same
+# placement, whatever the configuration: the tool on the test device's NUMA node
+# (numactl --cpunodebind --membind; PIN_NODE, default the NVMe controller's numa_node)
+# and the unbound workqueues' cpumask (/sys/devices/virtual/workqueue/cpumask) set to
+# that node's CPUs from the run's remount to its umount, then put back. Nothing else is
+# pinned (tau's kthreads are not). Unset or 0: as before.
+PIN_T1=${PIN_T1:-0}
+[[ $PIN_T1 == 0 || $PIN_T1 == 1 ]] || { echo "❌ PIN_T1 is 0 or 1"; exit 1; }
+WQ_MASK_FILE=/sys/devices/virtual/workqueue/cpumask WQ_ORIG="" PIN_MASK="" PIN_CPUS=""
+if (( PIN_T1 )); then
+  command -v numactl > /dev/null || { echo "❌ PIN_T1=1 needs numactl"; exit 1; }
+  PIN_NODE=${PIN_NODE:-$(cat "/sys/class/nvme/${TAU_DEVICE_NAME%n*}/device/numa_node" 2> /dev/null)}
+  [[ $PIN_NODE =~ ^[0-9]+$ && -r /sys/devices/system/node/node$PIN_NODE/cpulist ]] ||
+    { echo "❌ PIN_T1=1: no NUMA node for $TAU_DEVICE_NAME (give PIN_NODE)"; exit 1; }
+  PIN_CPUS=$(cat "/sys/devices/system/node/node$PIN_NODE/cpulist")
+  PIN_MASK=$(python3 -c '
+import sys
+cpus = set()
+for part in sys.argv[1].split(","):
+    a, _, b = part.partition("-")
+    cpus.update(range(int(a), int(b or a) + 1))
+m, groups = sum(1 << c for c in cpus), []
+while True:
+    groups.append("%08x" % (m & 0xffffffff))
+    m >>= 32
+    if not m:
+        break
+print(",".join(reversed(groups)))' "$PIN_CPUS")
+  WQ_ORIG=$(cat "$WQ_MASK_FILE")
+  # the mask goes back on any exit, also after a failed run
+  trap '[[ -z $WQ_ORIG ]] || echo "$WQ_ORIG" | sudo tee "$WQ_MASK_FILE" > /dev/null' EXIT
+fi
 R1_FSYNC_N=${R1_FSYNC_N:-1}
 R1_IDLE=${R1_IDLE:-}   # sparse: see r1 above; empty: R1_OPEN's F files of TOTAL_GB/F each, as before
 R1_MEM=${R1_MEM:-0}    # 1: the tau files and memory of every r1 run (see r1 above)
@@ -221,6 +253,7 @@ log_env "$RESULT_DIR/env.txt"
   echo "zfs_arc_max: $(cat /sys/module/zfs/parameters/zfs_arc_max 2>/dev/null)"
   echo "TOOL=$TOOL CONFIGS=$CONFIGS EXPS=$EXPS OPS=$OPS THREADS_LIST=$THREADS_LIST FILES_LIST=$FILES_LIST REPS=$REPS REPS_TOP=$REPS_TOP RAMP=$RAMP RUNTIME=$RUNTIME TOTAL_GB=$TOTAL_GB SETTLE=$SETTLE FSYNC_N=$FSYNC_N FIRST_MODE=$FIRST_MODE FRESH_PER=$FRESH_PER TAU_JOURNAL_GB=$TAU_JOURNAL_GB BW_LOG=$BW_LOG TOP_T=$TOP_T ZONED_CONFIGS=$ZONED_CONFIGS ZONED_DIST=$ZONED_DIST R1_FILES=$R1_FILES R1_OPEN=$R1_OPEN R1_FSYNC_N=$R1_FSYNC_N M3_TRACE=${M3_TRACE:-0}"
 } >> "$RESULT_DIR/env.txt"
+(( ! PIN_T1 )) || echo "PIN_T1=1: T=1 runs: numactl --cpunodebind=$PIN_NODE --membind=$PIN_NODE (node $PIN_NODE: CPUs $PIN_CPUS); $WQ_MASK_FILE $PIN_MASK during the run (was $WQ_ORIG)" >> "$RESULT_DIR/env.txt"
 [[ $M3_OFFCPU != 1 ]] || echo "M3_OFFCPU=1: m3_offcpu_tau.bt $(md5sum < "$HERE/m3_offcpu_tau.bt" | cut -c1-8) in the M3 tracer (m3_phases.kernel.bt)" >> "$RESULT_DIR/env.txt"
 (( ! M3_CPU && ! M3_IO )) || echo "M3_CPU=$M3_CPU M3_IO=$M3_IO M3_PERF=$M3_PERF: $(basename "$M3_X") $(md5sum < "$M3_X" | cut -c1-8) in the M3 tracer (m3_phases.kernel.bt)$([[ $M3_PERF == 1 ]] && echo "; $PERF_BIN $("$PERF_BIN" --version 2> /dev/null) record -e cycles:k -F 999 --call-graph fp -k mono -p <tool>")" >> "$RESULT_DIR/env.txt"
 echo "=== fio: $RESULT_DIR ($CONFIGS | $EXPS | $OPS | threads $THREADS_LIST | files $FILES_LIST | $KERNEL) $(date -u --rfc-3339=seconds)"
@@ -279,7 +312,8 @@ fs_umount() {  # idempotent
 
 # kernel log lines after a marker line (the ring buffer is full: no counting)
 kmark() { echo "$1" | sudo tee /dev/kmsg > /dev/null; }
-klines() { sudo dmesg | awk -v m="$1" 'f { print } index($0, m) { f = 1 }'; }
+# (the marker line itself included: fio_report.py times the Tau_Daemon lines from it)
+klines() { sudo dmesg | awk -v m="$1" 'index($0, m) { f = 1 } f { print }'; }
 
 devstat() { awk '{ print $5, $7, ($16 == "" ? 0 : $16) }' "/sys/block/$STATDEV/stat"; }
 
@@ -459,10 +493,14 @@ aw_args() {  # <config> <job text> <out prefix> <mode time|size>
 # the caller. The device counters are read at the start, after the ramp and
 # after the umount.
 run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> <mode> <dir>
-  local cfg=$1 out=$RESULT_DIR/runs/$LABEL mark t0 t1 t2 d0 d1 d2 pid ramp=0 memo=0 tcpid="" i
+  local cfg=$1 out=$RESULT_DIR/runs/$LABEL mark t0 t1 t2 d0 d1 d2 pid ramp=0 memo=0 tcpid="" i pin=() aff=""
   [[ $9 != time ]] || ramp=$(grep -m1 '^ramp_time=' <<< "$JOB" | cut -d= -f2)
   ramp=${ramp:-0}
   if [[ $R1_MEM == 1 && $2 == r1 ]]; then memo=1; fi
+  if (( PIN_T1 && $4 == 1 )); then   # PIN_T1: from the remount to the umount
+    pin=(numactl --cpunodebind="$PIN_NODE" --membind="$PIN_NODE")
+    echo "$PIN_MASK" | sudo tee "$WQ_MASK_FILE" > /dev/null
+  fi
   fs_umount "$cfg"
   drop_caches > /dev/null
   fs_mount "$cfg"
@@ -482,16 +520,20 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
   d0=$(devstat); t0=$(date +%s.%N)
   if [[ $TOOL == atomicw ]]; then
     aw_args "$cfg" "$JOB" "$out" "$9"
-    echo "$AW ${AWARGS[*]}" > "$out.cmd"
+    echo "${pin[*]}${pin[*]:+ }$AW ${AWARGS[*]}" > "$out.cmd"
     "$AW" --csv-header > "$out.aw.csv"
-    "$AW" "${AWARGS[@]}" >> "$out.aw.csv" 2> "$out.err" &
+    "${pin[@]}" "$AW" "${AWARGS[@]}" >> "$out.aw.csv" 2> "$out.err" &
   elif [[ $cfg == tau-* ]]; then
     env LD_PRELOAD="$PRE" TAU_PREFIX="$MOUNT_DIR" TAU_PRELOAD_DEBUG=summary \
-      fio --output-format=json --output="$out.json" "$out.fio" 2> "$out.err" &
+      "${pin[@]}" fio --output-format=json --output="$out.json" "$out.fio" 2> "$out.err" &
   else
-    fio --output-format=json --output="$out.json" "$out.fio" 2> "$out.err" &
+    "${pin[@]}" fio --output-format=json --output="$out.json" "$out.fio" 2> "$out.err" &
   fi
   pid=$!
+  rm -f "$out.aff"
+  if (( ${#pin[@]} )); then   # the placement the tool got (numactl execs it: same pid), off the timing path
+    ( sleep 2; echo "$(taskset -pc "$pid" 2> /dev/null | sed 's/.*: //'); wq $(cat "$WQ_MASK_FILE")" > "$out.aff" ) &
+  fi
   local trp="" perfp=""
   if [[ "${M3_TRACE:-0}" == 1 ]]; then   # EVAL_PLAN M3: the run's fsync phases, after the ramp
     ( sleep "$ramp"; exec sudo env BPFTRACE_MAX_MAP_KEYS=100000 bpftrace "$M3_BT" "$pid" "$DEVT" ) \
@@ -525,8 +567,14 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
   sync -f "${10}"
   fs_umount "$cfg"
   t2=$(date +%s.%N); d2=$(devstat)
+  (( ! ${#pin[@]} )) || echo "$WQ_ORIG" | sudo tee "$WQ_MASK_FILE" > /dev/null
+  [[ ! -s $out.aff ]] || aff=$(cat "$out.aff")
   {
     echo "exp=$2 config=$cfg op=$3 threads=$4 files=$5 fdatasync_n=$6 dist=$7 rep=$8 mode=$9 kernel=$KERNEL"
+    if (( ${#pin[@]} )); then
+      echo "pin=node$PIN_NODE"
+      echo "pin_detail=${pin[*]} | tool affinity ${aff%%; *} | ${aff##*; } (put back to $WQ_ORIG after the umount)"
+    fi
     echo "elapsed_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }')"
     echo "elapsed_total_s=$(awk -v a="$t0" -v b="$t2" 'BEGIN { printf "%.1f", b - a }')"
     echo "dev_start=$d0"
@@ -536,7 +584,7 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
     [[ ! -s $out.fds ]] || cat "$out.fds"
   } > "$out.info"
   klines "$mark" | grep -E 'Tau_Daemon|TAU|tau_|fio-run' > "$out.tau" || true
-  rm -f "$out.fds" "$out.dramp"
+  rm -f "$out.fds" "$out.dramp" "$out.aff"
   python3 "$HERE/fio_report.py" row "$out" >> "$CSV"
   echo "    $LABEL: $(python3 "$HERE/fio_report.py" brief "$out") $(date -u +%T)"
 }
@@ -578,7 +626,7 @@ overwrite_runs() {  # <config> <T>: e1 overwrite at T, and the TOP_T experiments
     LABEL="gate_${cfg}_overwrite_t${t}_f${t}_r1"
     JOB=$(job_e1 overwrite "$dir" "$t" "$FSYNC_N" "$RAMP")
     run_fio "$cfg" gate overwrite "$t" "$t" "$FSYNC_N" uniform 1 time "$dir"
-    python3 "$HERE/fio_report.py" gate "$RESULT_DIR/runs/$LABEL" | tee "$RESULT_DIR/gate.txt"
+    python3 "$HERE/fio_report.py" gate "$RESULT_DIR/runs/$LABEL" "$TAU_JOURNAL_GB" | tee "$RESULT_DIR/gate.txt"   # the journal as mounted
   fi
   if has "$EXPS" kcheck; then
     for (( rep = 1; rep <= REPS_TOP; rep++ )); do
