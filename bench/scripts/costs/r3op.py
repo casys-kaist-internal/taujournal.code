@@ -43,6 +43,14 @@ after the call instead, which leaves tau's own part (the next journald pass).
 the start) and the call: a shrinker scan makes tau checkpoint the oldest tx
 whole, so a res1g run with one is void (also the probes shrink_scan, cpq_*).  Before the call, the device has to be
 quiet for 1 s (at most --quiet-max s of waiting).  One JSON object on stdout.
+
+--fs-flush (opt-in, the final-kernel list of 2026-11-29): the flushes the file
+system asked for, counted where bios enter the block layer (kprobe on
+submit_bio_noacct, bpftrace), before a write-through device (the PM1735) has its
+REQ_PREFLUSH / REQ_FUA dropped there; the tracefs counts above (sync_flush,
+sync_fua) see only what reached the device.  Bios to --dev with either flag:
+fs_<pre|sync|after>_preflush, _fua, _empty (a PREFLUSH with no data, e.g.
+blkdev_issue_flush); fs_flush_ok = the tracer attached.
 """
 import argparse
 import bisect
@@ -52,9 +60,11 @@ import fcntl
 import json
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 O_TAU_UNTORN = 0o40000000
@@ -325,6 +335,67 @@ def classify(text, t0, t1, home, part0):
     return res, commits
 
 
+# ---------------------------------------------------------------- --fs-flush
+
+REQ_FUA, REQ_PREFLUSH = 1 << 17, 1 << 18   # 6.8 blk_types.h: REQ_OP_BITS 8, then the flag bits
+FS_FLUSH_BT = """
+kprobe:submit_bio_noacct
+{
+  $b = (struct bio *)arg0;
+  if ($b->bi_bdev->bd_dev == (uint32)$1) {
+    $f = $b->bi_opf;
+    if ($f & %d) {
+      printf("%%llu %%u %%u\\n", nsecs, $f, $b->bi_iter.bi_size);
+    }
+  }
+}
+""" % (REQ_FUA | REQ_PREFLUSH)
+
+
+def fs_flush_start(dev):
+    """bpftrace on submit_bio_noacct for dev (kernel dev_t); (process, output file) once attached"""
+    out = tempfile.NamedTemporaryFile(prefix="r3op_fsflush_", suffix=".txt", delete=False)
+    p = subprocess.Popen(["bpftrace", "-e", FS_FLUSH_BT, str(dev)], stdout=out, stderr=subprocess.STDOUT)
+    for _ in range(600):   # up to 60 s
+        time.sleep(0.1)
+        with open(out.name) as f:
+            if "Attaching" in f.read():
+                return p, out.name
+        if p.poll() is not None:
+            break
+    return p, out.name
+
+
+def fs_flush_stop(p, path, t0, t1):
+    """the counts per window (pre: before t0, sync: t0..t1, after), and whether the tracer ran"""
+    ok = p.poll() is None
+    if ok:
+        p.send_signal(signal.SIGINT)
+    try:
+        p.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    with open(path) as f:
+        text = f.read()
+    os.unlink(path)
+    ok = ok and "Attaching" in text
+    res = {w: {"preflush": 0, "fua": 0, "empty": 0} for w in ("pre", "sync", "after")}
+    for line in text.splitlines():
+        w = line.split()
+        if len(w) != 3 or not all(x.isdigit() for x in w):
+            continue
+        ts, opf, size = int(w[0]), int(w[1]), int(w[2])
+        win = "pre" if ts < t0 else ("sync" if ts <= t1 else "after")
+        if opf & REQ_PREFLUSH:
+            res[win]["preflush"] += 1
+            if size == 0:
+                res[win]["empty"] += 1
+        if opf & REQ_FUA:
+            res[win]["fua"] += 1
+    return res, ok
+
+
 # ---------------------------------------------------------------- measure
 
 def syncfs(path):
@@ -401,6 +472,7 @@ def cmd_measure(a):
     out["quiet_wait_s"] = round((mono_ns() - tq) / 1e9, 1)
     out["quiet"] = cur == prev
 
+    ff = fs_flush_start(jbd2_dev) if a.fs_flush else None
     have_jbd2 = trace_setup(devs, jbd2_dev, jbd2_dev)
     vma = vmstat()
     pr_a = probes()
@@ -459,6 +531,12 @@ def cmd_measure(a):
     pr_c = probes()
     text, overrun = trace_collect()
     t_end = mono_ns()
+    if ff is not None:
+        fres, fok = fs_flush_stop(ff[0], ff[1], t0, t1)
+        out["fs_flush_ok"] = fok
+        for w in ("pre", "sync", "after"):
+            for k, v in fres[w].items():
+                out[f"fs_{w}_{k}"] = v
 
     res, commits = classify(text, t0, t1, home, part0)
     out["lat_ms"] = round((t1 - t0) / 1e6, 3)
@@ -533,6 +611,8 @@ def main():
     c.add_argument("--seg-timeout", type=float, default=120.0)
     c.add_argument("--quiet-max", type=float, default=30.0)
     c.add_argument("--after-sync", action="store_true", help="syncfs right after the call")
+    c.add_argument("--fs-flush", action="store_true",
+                   help="count the flushes the file system asked for (bpftrace on submit_bio_noacct)")
     c.add_argument("--server-re", default="", help="--op cmd: regex whose group 1 is the server's ms")
     c.add_argument("--since-ns", type=int, default=0, help="CLOCK_MONOTONIC ns of the overwrite's end")
     c.add_argument("--vm0", default="", help="r3op.py vmstat output from before the overwrite")

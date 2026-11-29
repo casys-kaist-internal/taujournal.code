@@ -29,7 +29,9 @@ COLS = ("lat_ms", "sync_other_bytes", "sync_home_bytes", "sync_reqs", "sync_flus
         "after_other_bytes", "after_home_bytes", "after_reuse_bytes", "dev_sync_bytes", "dev_after_bytes",
         "resident_mib", "used_before", "used_after_call", "used_end", "seg_return_ms",
         "host_commit_ms", "age_at_call_s", "quiet_wait_s", "file_bytes", "home_bytes_mapped",
-        "server_ms", "trace_ok", "quiet", "window_s")
+        "server_ms", "trace_ok", "quiet", "window_s",
+        "fs_sync_preflush", "fs_sync_fua", "fs_sync_empty", "fs_after_preflush", "fs_after_fua",
+        "fs_after_empty", "fs_flush_ok")
 
 
 def void_reason(r):

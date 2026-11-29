@@ -79,6 +79,13 @@ TAU_JOURNAL_GB=${TAU_JOURNAL_GB:-32}
 AFTER_MIN=${AFTER_MIN:-6}
 SEG_TIMEOUT=${SEG_TIMEOUT:-120}
 NO_DISCARD=${NO_DISCARD:-0}
+# FS_FLUSH=1 (opt-in, the final-kernel list of 2026-11-29): r3op.py --fs-flush, the flushes the
+# file system asked for (bpftrace on submit_bio_noacct, before a write-through device drops
+# them): fs_<pre|sync|after>_preflush/_fua/_empty in results.jsonl. Unset or 0: as before.
+FS_FLUSH=${FS_FLUSH:-0}
+[[ $FS_FLUSH == 0 || $FS_FLUSH == 1 ]] || { echo "❌ FS_FLUSH is 0 or 1"; exit 1; }
+if (( FS_FLUSH )); then command -v bpftrace > /dev/null || { echo "❌ FS_FLUSH=1 needs bpftrace"; exit 1; }; fi
+FS_FLUSH_ARG=""; (( ! FS_FLUSH )) || FS_FLUSH_ARG=--fs-flush
 
 for c in $CONFIGS; do
   case $c in
@@ -125,6 +132,7 @@ log_env "$RESULT_DIR/env.txt"
     echo "tau probe counters: $(ls /sys/module/tau_journal/parameters | grep -c '^tau_probe_') (0: CONFIG_TAU_PROBE_TORN off)"
   fi
   sysctl vm.dirty_ratio vm.dirty_background_ratio vm.dirty_expire_centisecs vm.dirty_writeback_centisecs
+  echo "FS_FLUSH=$FS_FLUSH (1: r3op.py --fs-flush, flushes asked for at submit_bio_noacct)"
   echo "CONFIGS=$CONFIGS OPS=$OPS STATES=$STATES AFTERS=$AFTERS REPS=$REPS FILE_MB=$FILE_MB TAU_SEGSIZE=$TAU_SEGSIZE TAU_JOURNAL_GB=$TAU_JOURNAL_GB AFTER_MIN=$AFTER_MIN SEG_TIMEOUT=$SEG_TIMEOUT KCHECK=$KCHECK"
 } >> "$RESULT_DIR/env.txt"
 echo "=== r3: $RESULT_DIR ($CONFIGS | $OPS | $STATES | x$REPS | $KERNEL) $(date -u --rfc-3339=seconds)" | tee -a "$LOG"
@@ -203,7 +211,7 @@ run_one() {  # <config> <op> <state> <after: wait|sync> <rep>
   local cfg=$c
   [[ $c == tau-* ]] || cfg=$c$KSUF
   local label=(config=$cfg state=$st after=$af rep=$rep "overwrite=$ow")
-  sudo python3 "$OP" measure --op "$op" --path "$f" "${tau[@]}" "${read[@]}" "${sync[@]}" --dev "$TAU_DEVICE_NAME" \
+  sudo python3 "$OP" measure --op "$op" --path "$f" "${tau[@]}" "${read[@]}" "${sync[@]}" ${FS_FLUSH_ARG:+$FS_FLUSH_ARG} --dev "$TAU_DEVICE_NAME" \
     --statdevs "$STATDEV" --mnt "$MOUNT_DIR" ${base:+$( [[ $base != - ]] && echo --used-base "$base")} \
     --since-ns "$end" --vm0 "$vm0" --after-min "$AFTER_MIN" --seg-timeout "$SEG_TIMEOUT" \
     --label "${label[@]}" >> "$JSONL"
