@@ -43,7 +43,7 @@ COLS = ["exp", "config", "op", "threads", "files", "fdatasync_n", "dist", "rep",
         "tau_used_max_mb", "tau_running_max",
         "write_files", "cpu_proc_us_per_page", "cpu_host_us_per_page", "host_busy_pct", "slab_mb",
         "sunreclaim_mb", "tau_full_s", "pin", "probe_wr_inplace", "probe_wr_all", "probe_inplace_ratio",
-        "probe_home_ratio", "probe_check", "tau_fill_s", "tau_fill_src", "tau_usage_n"]
+        "probe_home_ratio", "probe_check", "tau_fill_s", "tau_fill_src", "tau_usage_n", "tau_used_max_pct"]
 ORDER = ["EXT4_Raw", "XFS_Raw", "EXT4_App", "XFS_App", "EXT4_Data", "ZFS", "tau-EXT4", "tau-XFS"]
 EXPS = ["e1", "e2", "sync1", "zoned", "bytes", "gate", "kcheck", "r1"]
 OPS = ["overwrite", "prealloc", "hole", "append"]
@@ -67,7 +67,8 @@ def sectors(inf, key):
 
 
 def tau_lines(prefix):
-    """(seconds after the run's marker, used MB, total MB, running tau)"""
+    """(seconds after the run's marker, or after the first line in a file without one, used MB, total MB,
+    running tau)"""
     p = Path(prefix + ".tau")
     if not p.exists():
         return []
@@ -78,8 +79,9 @@ def tau_lines(prefix):
             t0 = float(m.group(1))
         m = TAU_LINE.match(line)
         if m:
-            out.append((float(m.group(1)) - (t0 or float(m.group(1))), int(m.group(2)), int(m.group(3)),
-                        int(m.group(4))))
+            if t0 is None:   # no marker line (the runs before 2026-11-29's klines fix)
+                t0 = float(m.group(1))
+            out.append((float(m.group(1)) - t0, int(m.group(2)), int(m.group(3)), int(m.group(4))))
     return out
 
 
@@ -210,35 +212,51 @@ def probe_cols(r, prefix):
             r["probe_home_ratio"] = "%.4f" % (d["home_blocks"] / den)
 
 
+def cap_mb(prefix):
+    """the run's τ journal cap in MiB: TAU_JOURNAL_GB in the run's env.txt, None without it"""
+    p = Path(prefix).parent.parent / "env.txt"
+    m = re.search(r"\bTAU_JOURNAL_GB=(\d+)", p.read_text(errors="replace")) if p.exists() else None
+    return int(m.group(1)) * 1024 if m else None
+
+
 def fill_cols(r, prefix, inf, tl):
-    """tau_fill_s: seconds from the tool's start to the journal at 99% of its total. From <prefix>.jusage
-    (run_fio.sh TAU_USAGE=1: tau_journal_usage each second) when it holds samples, else from the Tau_Daemon lines
-    (every 15 s, timed from the run's marker); tau_fill_src says which, "never" when it did not fill in the run.
-    tau_usage_n: the samples read from <prefix>.jusage"""
+    """tau_fill_s: seconds from the tool's start to the journal at 99% of its cap (the limit, tjournal_size). From
+    <prefix>.jusage (run_fio.sh TAU_USAGE=1: tau_journal_usage each second, used/cap in segments) when it holds
+    samples, else from the Tau_Daemon lines (every 15 s, timed from the run's marker, used MB against the run's
+    TAU_JOURNAL_GB, or the line's Total without it); tau_fill_src says which, "never" when it did not fill in the
+    run. tau_full_s: the same moment in seconds into the measured window (negative: in the ramp). tau_usage_n: the
+    samples read from <prefix>.jusage. tau_used_max_pct: the most of the cap in use, from the same source"""
+    filled, mx = None, None
     p = Path(prefix + ".jusage")
+    n = 0
     if p.exists() and inf.get("tool_start_epoch"):
-        t0, filled, n = float(inf["tool_start_epoch"]), None, 0
+        t0 = float(inf["tool_start_epoch"])
         for line in p.read_text(errors="replace").splitlines():
             w = line.split()
             kv = dict(zip(w[2::2], w[3::2])) if len(w) > 2 else {}
             try:
-                used, total = int(kv["used"]), int(kv["total"])
+                used, lim = int(kv["used"]), int(kv.get("cap") or kv["total"])
             except (KeyError, ValueError):
                 continue
             n += 1
-            if filled is None and total and used >= total * 0.99:
+            if lim:
+                mx = max(mx or 0.0, used / lim)
+            if filled is None and lim and used >= lim * 0.99:
                 filled = float(w[0]) - t0
         r["tau_usage_n"] = str(n)
         if n:
             r["tau_fill_src"] = "jusage" if filled is not None else "never"
-            if filled is not None:
-                r["tau_fill_s"] = "%.0f" % filled
-            return
-    full = [x for x in tl if x[2] and x[1] >= x[2] * 0.99]
-    if tl:
+    if not n and tl:
+        cap = cap_mb(prefix)
+        full = [x for x in tl if (cap or x[2]) and x[1] >= (cap or x[2]) * 0.99]
+        mx = max((x[1] / (cap or x[2]) for x in tl if cap or x[2]), default=None)
         r["tau_fill_src"] = "daemon" if full else "never"
-        if full:
-            r["tau_fill_s"] = "%.0f" % full[0][0]
+        filled = full[0][0] if full else None
+    if mx is not None:
+        r["tau_used_max_pct"] = "%.1f" % (100 * mx)
+    if filled is not None:
+        r["tau_fill_s"] = "%.0f" % filled
+        r["tau_full_s"] = "%.0f" % (filled - ramp_s(prefix))
 
 
 def ramp_s(prefix):
@@ -258,11 +276,6 @@ def tau_cols(r, prefix):
     if tl:
         r["tau_used_max_mb"] = str(max(x[1] for x in tl))
         r["tau_running_max"] = str(max(x[3] for x in tl))
-        # tau_full_s: the first Tau_Daemon line (every 15 s) at 99% of the journal's total,
-        # in seconds into the measured window (after the ramp; negative: in the ramp); empty if it never filled
-        full = [x for x in tl if x[2] and x[1] >= x[2] * 0.99]
-        if full:
-            r["tau_full_s"] = "%.0f" % (full[0][0] - ramp_s(prefix))
 
 
 def header():
@@ -289,7 +302,7 @@ def brief(prefix):
         if r.get("tau_fill_s"):
             s += ", 99%% at %s s (%s)" % (r["tau_fill_s"], r["tau_fill_src"])
         elif r.get("tau_fill_src"):
-            s += ", never 99%% (%s)" % r["tau_fill_src"]
+            s += ", never 99%% (%s, max %s%%)" % (r["tau_fill_src"], r.get("tau_used_max_pct") or "?")
     if r["notes"]:
         s += " [%s]" % r["notes"]
     print(s)
