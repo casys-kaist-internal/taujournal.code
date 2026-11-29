@@ -43,7 +43,7 @@ COLS = ["exp", "config", "op", "threads", "files", "fdatasync_n", "dist", "rep",
         "tau_used_max_mb", "tau_running_max",
         "write_files", "cpu_proc_us_per_page", "cpu_host_us_per_page", "host_busy_pct", "slab_mb",
         "sunreclaim_mb", "tau_full_s", "pin", "probe_wr_inplace", "probe_wr_all", "probe_inplace_ratio",
-        "probe_home_ratio"]
+        "probe_home_ratio", "probe_check"]
 ORDER = ["EXT4_Raw", "XFS_Raw", "EXT4_App", "XFS_App", "EXT4_Data", "ZFS", "tau-EXT4", "tau-XFS"]
 EXPS = ["e1", "e2", "sync1", "zoned", "bytes", "gate", "kcheck", "r1"]
 OPS = ["overwrite", "prealloc", "hole", "append"]
@@ -201,6 +201,9 @@ def probe_cols(r, prefix):
         r["probe_wr_inplace"], r["probe_wr_all"] = str(d["wr_inplace"]), str(allw)
         if allw:
             r["probe_inplace_ratio"] = "%.4f" % (d["wr_inplace"] / allw)
+    if "wr_inplace" in d and "revoke_taken" in d and "wr_slowpath" in d:
+        # libra09:develop's checks for the counter (d1e9e934): revoke_taken <= wr_inplace <= wr_slowpath
+        r["probe_check"] = "ok" if d["revoke_taken"] <= d["wr_inplace"] <= d["wr_slowpath"] else "FAIL"
     if "home_blocks" in d and "jwrite_blocks" in d:
         den = d["home_blocks"] + d["jwrite_blocks"] - d.get("jwrite_desc", 0)
         if den:
