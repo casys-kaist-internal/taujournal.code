@@ -158,6 +158,11 @@ fi
 # TAU_PROBES=1 (opt-in, 2026-11-29): the tau probe counters (CONFIG_TAU_PROBE_TORN builds only:
 # /sys/module/tau_journal/parameters/tau_probe_*) at each run's start and after its umount, in <run>.probes;
 # a kernel without them records nothing. Unset or 0: as before.
+# TAU_USAGE=1 (opt-in, the user's warm-up rule of 2026-11-29): tau runs sample the journal's usage
+# (/sys/module/tau_journal/parameters/tau_journal_usage, the test device's line) every second from the tool's
+# start to its end, <run>.jusage; fio_report.py tau_fill_s = seconds from the tool's start to 99% of the total.
+TAU_USAGE=${TAU_USAGE:-0}
+[[ $TAU_USAGE == 0 || $TAU_USAGE == 1 ]] || { echo "❌ TAU_USAGE is 0 or 1"; exit 1; }
 TAU_PROBES=${TAU_PROBES:-0}
 [[ $TAU_PROBES == 0 || $TAU_PROBES == 1 ]] || { echo "❌ TAU_PROBES is 0 or 1"; exit 1; }
 probes_snap() {  # <begin|end> <out>
@@ -266,6 +271,7 @@ log_env "$RESULT_DIR/env.txt"
   echo "zfs_arc_max: $(cat /sys/module/zfs/parameters/zfs_arc_max 2>/dev/null)"
   echo "TOOL=$TOOL CONFIGS=$CONFIGS EXPS=$EXPS OPS=$OPS THREADS_LIST=$THREADS_LIST FILES_LIST=$FILES_LIST REPS=$REPS REPS_TOP=$REPS_TOP RAMP=$RAMP RUNTIME=$RUNTIME TOTAL_GB=$TOTAL_GB SETTLE=$SETTLE FSYNC_N=$FSYNC_N FIRST_MODE=$FIRST_MODE FRESH_PER=$FRESH_PER TAU_JOURNAL_GB=$TAU_JOURNAL_GB BW_LOG=$BW_LOG TOP_T=$TOP_T ZONED_CONFIGS=$ZONED_CONFIGS ZONED_DIST=$ZONED_DIST R1_FILES=$R1_FILES R1_OPEN=$R1_OPEN R1_FSYNC_N=$R1_FSYNC_N M3_TRACE=${M3_TRACE:-0}"
 } >> "$RESULT_DIR/env.txt"
+(( ! TAU_USAGE )) || echo "TAU_USAGE=1: tau runs sample tau_journal_usage every second (<run>.jusage)" >> "$RESULT_DIR/env.txt"
 (( ! TAU_PROBES )) || echo "TAU_PROBES=1: the tau probe counters ($(ls /sys/module/tau_journal/parameters 2> /dev/null | grep -c '^tau_probe_') on this kernel) at each run's start and after its umount (<run>.probes)" >> "$RESULT_DIR/env.txt"
 (( ! PIN_T1 )) || echo "PIN_T1=1: T=1 runs: numactl --cpunodebind=$PIN_NODE --membind=$PIN_NODE (node $PIN_NODE: CPUs $PIN_CPUS); $WQ_MASK_FILE $PIN_MASK during the run (was $WQ_ORIG)" >> "$RESULT_DIR/env.txt"
 [[ $M3_OFFCPU != 1 ]] || echo "M3_OFFCPU=1: m3_offcpu_tau.bt $(md5sum < "$HERE/m3_offcpu_tau.bt" | cut -c1-8) in the M3 tracer (m3_phases.kernel.bt)" >> "$RESULT_DIR/env.txt"
@@ -545,7 +551,13 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
     "${pin[@]}" fio --output-format=json --output="$out.json" "$out.fio" 2> "$out.err" &
   fi
   pid=$!
-  rm -f "$out.aff"
+  rm -f "$out.aff" "$out.jusage"
+  if (( TAU_USAGE )) && [[ $cfg == tau-* ]]; then   # the journal's usage each second while the tool runs
+    ( while [[ -d /proc/$pid ]]; do
+        echo "$(date +%s.%N) $(grep -m1 "^${TAU_DEVICE_NAME}-" /sys/module/tau_journal/parameters/tau_journal_usage 2> /dev/null)"
+        sleep 1
+      done ) > "$out.jusage" 2> /dev/null &
+  fi
   if (( ${#pin[@]} )); then   # the placement the tool got (numactl execs it: same pid), off the timing path
     ( sleep 2; echo "$(taskset -pc "$pid" 2> /dev/null | sed 's/.*: //'); wq $(cat "$WQ_MASK_FILE")" > "$out.aff" ) &
   fi
@@ -591,6 +603,7 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
       echo "pin=node$PIN_NODE"
       echo "pin_detail=${pin[*]} | tool affinity ${aff%%; *} | ${aff##*; } (put back to $WQ_ORIG after the umount)"
     fi
+    echo "tool_start_epoch=$t0"
     echo "elapsed_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }')"
     echo "elapsed_total_s=$(awk -v a="$t0" -v b="$t2" 'BEGIN { printf "%.1f", b - a }')"
     echo "dev_start=$d0"

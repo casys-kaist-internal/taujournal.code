@@ -43,7 +43,7 @@ COLS = ["exp", "config", "op", "threads", "files", "fdatasync_n", "dist", "rep",
         "tau_used_max_mb", "tau_running_max",
         "write_files", "cpu_proc_us_per_page", "cpu_host_us_per_page", "host_busy_pct", "slab_mb",
         "sunreclaim_mb", "tau_full_s", "pin", "probe_wr_inplace", "probe_wr_all", "probe_inplace_ratio",
-        "probe_home_ratio", "probe_check"]
+        "probe_home_ratio", "probe_check", "tau_fill_s", "tau_fill_src", "tau_usage_n"]
 ORDER = ["EXT4_Raw", "XFS_Raw", "EXT4_App", "XFS_App", "EXT4_Data", "ZFS", "tau-EXT4", "tau-XFS"]
 EXPS = ["e1", "e2", "sync1", "zoned", "bytes", "gate", "kcheck", "r1"]
 OPS = ["overwrite", "prealloc", "hole", "append"]
@@ -210,6 +210,37 @@ def probe_cols(r, prefix):
             r["probe_home_ratio"] = "%.4f" % (d["home_blocks"] / den)
 
 
+def fill_cols(r, prefix, inf, tl):
+    """tau_fill_s: seconds from the tool's start to the journal at 99% of its total. From <prefix>.jusage
+    (run_fio.sh TAU_USAGE=1: tau_journal_usage each second) when it holds samples, else from the Tau_Daemon lines
+    (every 15 s, timed from the run's marker); tau_fill_src says which, "never" when it did not fill in the run.
+    tau_usage_n: the samples read from <prefix>.jusage"""
+    p = Path(prefix + ".jusage")
+    if p.exists() and inf.get("tool_start_epoch"):
+        t0, filled, n = float(inf["tool_start_epoch"]), None, 0
+        for line in p.read_text(errors="replace").splitlines():
+            w = line.split()
+            kv = dict(zip(w[2::2], w[3::2])) if len(w) > 2 else {}
+            try:
+                used, total = int(kv["used"]), int(kv["total"])
+            except (KeyError, ValueError):
+                continue
+            n += 1
+            if filled is None and total and used >= total * 0.99:
+                filled = float(w[0]) - t0
+        r["tau_usage_n"] = str(n)
+        if n:
+            r["tau_fill_src"] = "jusage" if filled is not None else "never"
+            if filled is not None:
+                r["tau_fill_s"] = "%.0f" % filled
+            return
+    full = [x for x in tl if x[2] and x[1] >= x[2] * 0.99]
+    if tl:
+        r["tau_fill_src"] = "daemon" if full else "never"
+        if full:
+            r["tau_fill_s"] = "%.0f" % full[0][0]
+
+
 def ramp_s(prefix):
     """the job's ramp_time (s), 0 without one"""
     p = Path(prefix + ".fio")
@@ -223,11 +254,12 @@ def tau_cols(r, prefix):
     r["pin"] = inf.get("pin", "")
     probe_cols(r, prefix)
     tl = tau_lines(prefix)
+    fill_cols(r, prefix, inf, tl)
     if tl:
         r["tau_used_max_mb"] = str(max(x[1] for x in tl))
         r["tau_running_max"] = str(max(x[3] for x in tl))
         # tau_full_s: the first Tau_Daemon line (every 15 s) at 99% of the journal's total,
-        # in seconds into the measured window (after the ramp); empty if it never filled
+        # in seconds into the measured window (after the ramp; negative: in the ramp); empty if it never filled
         full = [x for x in tl if x[2] and x[1] >= x[2] * 0.99]
         if full:
             r["tau_full_s"] = "%.0f" % (full[0][0] - ramp_s(prefix))
@@ -254,6 +286,10 @@ def brief(prefix):
         s += ", %s s" % r["runtime_s"]
     if r["config"].startswith("tau-"):
         s += ", fds %s, journal max %s MB" % (r["tau_fds"] or "?", r.get("tau_used_max_mb") or "-")
+        if r.get("tau_fill_s"):
+            s += ", 99%% at %s s (%s)" % (r["tau_fill_s"], r["tau_fill_src"])
+        elif r.get("tau_fill_src"):
+            s += ", never 99%% (%s)" % r["tau_fill_src"]
     if r["notes"]:
         s += " [%s]" % r["notes"]
     print(s)
