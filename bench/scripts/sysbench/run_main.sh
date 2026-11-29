@@ -130,6 +130,10 @@ case "$VARIANT" in
     MY_EXTRA_ARGS="--innodb_log_writer_threads=OFF" ;;
   uniform)  # row ids uniform over each table instead of sysbench's default (special)
     SB_RAND_TYPE=uniform ;;
+  wal1g)  # the final-kernel list's D1 cell (2026-11-29): PostgreSQL's own default
+          # max_wal_size, 1 GB, instead of the protocol's 16 GB (postgres/api.sh)
+    [[ "$DBMS" == "postgres" ]] || { echo "❌ VARIANT=wal1g is for postgres"; exit 1; }
+    PG_MAX_WAL_SIZE=1GB ;;
   binlog)  # MySQL 8.4 default binary log (on, sync_binlog=1) instead of off
     [[ "$DBMS" == "mysql" ]] || { echo "❌ VARIANT=binlog is for mysql"; exit 1; }
     MY_BINLOG=ON ;;
@@ -185,6 +189,10 @@ if [[ -n "$PROFILE" ]]; then
   LAST_POINT_RUNS=1
   IOSTAT=1
 fi
+
+# Opt-in counters inside the throughput runs (R3_CALLS=1, TAU_MEM=1; the final-kernel
+# list of 2026-11-29): see counters_init in common.sh. Unset or 0, nothing changes.
+counters_init || exit 1
 
 TABLE=$MAIN_TABLES
 ROWS=$MAIN_ROWS_PER_TABLE
@@ -258,6 +266,8 @@ run_sweep() {
 
     echo "--> Benchmarking $LABEL"
     if [[ -n "$PROFILE" && "$THREADS" == "$last" ]]; then profile_begin "$LABEL"; fi
+    taumem_snap begin "$RESULT_DIR/${LABEL}.taumem"
+    r3c_mark "measure_${LABEL}"
     log_io_counters begin "$RESULT_DIR/${LABEL}.io" || true
     if (( IOSTAT )); then iostat_start "$RESULT_DIR/${LABEL}.iostat" $((RUNNING_TIME + 10)); fi
     $SB_PIN sysbench $WORKLOAD "${SB_ARGS[@]}" --threads=$THREADS --time=$RUNNING_TIME \
@@ -265,6 +275,8 @@ run_sweep() {
       --report-interval=10 --percentile=99 --histogram=on run > "$RESULT_DIR/${LABEL}.log"
     iostat_stop
     log_io_counters end "$RESULT_DIR/${LABEL}.io" || true
+    r3c_mark "after_${LABEL}"
+    taumem_snap end "$RESULT_DIR/${LABEL}.taumem"
     # an `if`, not `&&`: as the last command of the loop a false test would
     # return 1 from run_sweep and stop the script under set -e
     if [[ -n "$PROFILE" && "$THREADS" == "$last" ]]; then profile_end "$LABEL"; fi
@@ -286,7 +298,9 @@ run_postgres_block() {
   case $FS in btrfs|zfs*) pg_cow_settings $PG_DATA ;; esac
   if [[ -n "$PROFILE" ]]; then profile_pg_settings $PG_DATA; fi
 
+  taucount_start "$RESULT_DIR/$BLOCK"
   $PG_BIN/pg_ctl -D $PG_DATA -l "$RESULT_DIR/${BLOCK}_server.log" start
+  r3c_start "$RESULT_DIR/$BLOCK"
   log_pg_specs "$RESULT_DIR/${BLOCK}.spec" "$DBNAME" "$BLOCK"
   if [[ -n "$PROFILE" ]]; then profile_dump_once "$RESULT_DIR/$BLOCK"; fi
 
@@ -295,10 +309,12 @@ run_postgres_block() {
            --pgsql-user="$PGUSER" --pgsql-db="$DBNAME"
            --tables=$TABLE --table-size=$ROWS --rand-type=$SB_RAND_TYPE)
   run_sweep
+  r3c_stop
 
   # The shutdown checkpoint can write all of shared_buffers; on ext4 data=journal
   # that took ~65 s, past pg_ctl's default 60 s wait.
   $PG_BIN/pg_ctl -D $PG_DATA -t 600 stop
+  taucount_stop
   umount_fs $MOUNT_DIR
 }
 
@@ -333,7 +349,9 @@ run_mysql_block() {
     MY_EXTRA_ARGS="$MY_EXTRA_ARGS --innodb_log_group_home_dir=$log_dir"
   fi
   echo "[*] Start mysqld"
+  taucount_start "$RESULT_DIR/$BLOCK"
   start_mysqld "$MY_DATA" "$MY_SOCK" $DBW "$RESULT_DIR/${BLOCK}_server.log"
+  r3c_start "$RESULT_DIR/$BLOCK"
   MY_EXTRA_ARGS=$my_extra
   log_mysql_specs $MY_SOCK "$RESULT_DIR/${BLOCK}.spec" $DBNAME
   if [[ -n "$PROFILE" ]]; then
@@ -345,10 +363,12 @@ run_mysql_block() {
            --mysql-user=root --mysql-socket="$MY_SOCK" --mysql-db="$DBNAME"
            --tables=$TABLE --table-size=$ROWS --rand-type=$SB_RAND_TYPE)
   run_sweep
+  r3c_stop
 
   log_numa_maps $MYSQLD_PID "$RESULT_DIR/${BLOCK}.spec"
   $MYSQL_BIN/mysqladmin -uroot --socket="$MY_SOCK" shutdown
   wait $MYSQLD_PID || true
+  taucount_stop
   umount_fs $MOUNT_DIR
 }
 
@@ -377,6 +397,10 @@ for WORKLOAD in "${WORKLOADS[@]}"; do
         "fill_before_restore=${TAU_FILL_BEFORE_RESTORE:-0} no_discard=${TAU_NO_DISCARD:-0}" \
         "pg_pre_checkpoint=$PG_PRE_CHECKPOINT fixed_seed=$SB_FIXED_SEED prewrite_redo=${MY_PREWRITE_REDO:-0}" \
         >> "$RESULT_DIR/${BLOCK}.spec"
+      if (( R3_CALLS + TAU_MEM )); then
+        echo "counters: r3_calls=$R3_CALLS tau_mem=$TAU_MEM (opt-in, inside the throughput runs)" \
+          >> "$RESULT_DIR/${BLOCK}.spec"
+      fi
       restore_filesystem $FS "$IMAGE_KEY" $BACKUP_DIR
       mount_fs $FS $MOUNT_DIR
       echo "mount: $(findmnt -no FSTYPE,OPTIONS "$MOUNT_DIR" | head -1)" >> "$RESULT_DIR/${BLOCK}.spec"

@@ -447,6 +447,107 @@ log_tau_fds() {
     echo "tau-flagged fds under $MNT: $tau of $n; mount options: $(findmnt -no OPTIONS "$MNT" | head -1)"' >> "$out" 2>/dev/null || true
 }
 
+# Opt-in counters inside the throughput runs of run_main.sh and run_tpcc.sh (the
+# final-kernel list of 2026-11-29); unset or 0, nothing changes.
+#   R3_CALLS=1: costs/r3_calls.bt (kprobes on do_truncate, vfs_unlink,
+#     vfs_fallocate, vfs_rename: they fire only on those rare calls) from the
+#     database's start to the end of the block's last measurement, every
+#     measurement marked: phases measure_<label> and after_<label> in
+#     <block>.r3calls.marks; costs/r3_calls_report.py writes <block>.r3calls.txt (the
+#     calls per phase, the database's data files flagged). PROFILE=r3 is the
+#     profiled form (one 64-terminal run, not a result); this keeps the protocol.
+#   TAU_MEM=1, tau file systems only: /proc/meminfo, the slab lines (tau_*, jbd2_*,
+#     buffer_head, kmalloc-*, the inode caches) and the database's open tau-flagged
+#     files (distinct paths) at each measurement's begin and end (<label>.taumem);
+#     the tau files alive (bpftrace on alloc_tau / free_tau each second from before
+#     the database starts, <block>.taucount: alloc - free).
+# The callers: counters_init after PROFILE is known; taucount_start <prefix> before
+# the database starts, r3c_start <prefix> right after; r3c_mark measure_<label> and
+# taumem_snap begin <file> before each measurement, r3c_mark after_<label> and
+# taumem_snap end <file> after it; r3c_stop after the last measurement;
+# taucount_stop once the database has stopped. Uses FS, DEVICE, MOUNT_DIR.
+counters_init() {
+  R3_CALLS=${R3_CALLS:-0} TAU_MEM=${TAU_MEM:-0} R3C_PID="" TAUC_PID="" R3C_OUT=""
+  local v
+  for v in R3_CALLS TAU_MEM; do
+    [[ ${!v} == 0 || ${!v} == 1 ]] || { echo "❌ $v is 0 or 1"; return 1; }
+  done
+  if (( R3_CALLS )) && [[ -n "${PROFILE:-}" ]]; then
+    echo "❌ R3_CALLS=1 is for throughput runs (PROFILE=r3 is the profiled form)"; return 1
+  fi
+  if (( R3_CALLS + TAU_MEM )); then
+    command -v bpftrace > /dev/null || { echo "❌ R3_CALLS / TAU_MEM need bpftrace"; return 1; }
+    [[ -e /sys/kernel/btf/vmlinux || -r "${BPFTRACE_BTF:-}" ]] ||
+      { echo "❌ R3_CALLS / TAU_MEM need the kernel's BTF (or BPFTRACE_BTF)"; return 1; }
+  fi
+  return 0
+}
+r3c_mark() {  # <phase>: a phase start in <prefix>.r3calls.marks, in bpftrace's clock
+  (( ${R3_CALLS:-0} )) && [[ -n "$R3C_PID" ]] || return 0
+  echo "$1 $(python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_MONOTONIC))') $(date -u +%FT%T.%N)" \
+    >> "$R3C_OUT.marks"
+}
+r3c_start() {  # <out prefix>: right after the database has started
+  (( ${R3_CALLS:-0} )) || return 0
+  local devnum=0 i
+  case "$FS" in   # the test file system's s_dev; zfs and btrfs have their own: watch all
+    zfs*|btrfs*) ;;
+    *) devnum=$(( (0x$(stat -c %t "$DEVICE") << 20) | 0x$(stat -c %T "$DEVICE") )) ;;
+  esac
+  R3C_OUT=$1.r3calls
+  sudo env ${BPFTRACE_BTF:+BPFTRACE_BTF=$BPFTRACE_BTF} bpftrace "$TAUFS_BENCH/scripts/costs/r3_calls.bt" \
+    "$devnum" > "$R3C_OUT" 2>&1 &
+  R3C_PID=$!
+  for (( i = 0; i < 60; i++ )); do
+    grep -q "^Attaching" "$R3C_OUT" 2>/dev/null && break
+    sleep 1
+  done
+  r3c_mark warmup
+}
+r3c_stop() {  # after the block's last measurement, before the database stops
+  [[ -n "$R3C_PID" ]] || return 0
+  r3c_mark stop
+  sudo kill -INT "$R3C_PID" 2>/dev/null || true
+  wait "$R3C_PID" 2>/dev/null || true
+  R3C_PID=""
+  python3 "$TAUFS_BENCH/scripts/costs/r3_calls_report.py" "$R3C_OUT" > "$R3C_OUT.txt" 2>&1 || true
+}
+taumem_snap() {  # <begin|end> <out>
+  (( ${TAU_MEM:-0} )) && [[ "$FS" == *tau* ]] || return 0
+  {
+    echo "== $1 $(date -u +%s.%N)"
+    cat /proc/meminfo
+    sudo grep -E '^(tau_|jbd2_|buffer_head |kmalloc-|ext4_inode_cache |xfs_inode )' /proc/slabinfo
+    sudo env MNT="$MOUNT_DIR" bash -c '
+      for p in $(pgrep -x "postgres|mysqld"); do
+        for fd in /proc/$p/fd/*; do
+          t=$(readlink "$fd" 2>/dev/null) || continue
+          [[ $t == "$MNT"/* ]] || continue
+          fl=$(awk "/^flags:/{print \$2}" "/proc/$p/fdinfo/${fd##*/}" 2>/dev/null) || continue
+          [[ -n $fl ]] && (( 8#$fl & 8#40000000 )) && echo "$t"
+        done
+      done | sort -u | wc -l | sed "s/^/open tau-flagged files (distinct paths): /"'
+  } >> "$2" 2>&1
+  return 0
+}
+taucount_start() {  # <out prefix>: before the database starts
+  (( ${TAU_MEM:-0} )) && [[ "$FS" == *tau* ]] || return 0
+  local i
+  sudo bpftrace -e 'kretfunc:vmlinux:alloc_tau /retval != 0/ { @a = count(); } kfunc:vmlinux:free_tau { @f = count(); }
+    interval:s:1 { printf("t %llu\n", nsecs); print(@a); print(@f); }' > "$1.taucount" 2>&1 &
+  TAUC_PID=$!
+  for (( i = 0; i < 60; i++ )); do
+    grep -q '^Attaching' "$1.taucount" 2>/dev/null && break
+    sleep 1
+  done
+}
+taucount_stop() {  # once the database has stopped
+  [[ -n "$TAUC_PID" ]] || return 0
+  sudo kill -INT "$TAUC_PID" 2>/dev/null || true
+  wait "$TAUC_PID" 2>/dev/null || true
+  TAUC_PID=""
+}
+
 log_dev_stat() {
   local tag="$1" out="$2" re="^${TAU_DEVICE_NAME}\$"
   if [[ "$TAU_DEVICE_NAME" =~ ^(nvme[0-9]+)(n[0-9]+)$ ]]; then

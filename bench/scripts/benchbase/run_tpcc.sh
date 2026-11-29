@@ -82,6 +82,9 @@ case "$PROFILE" in
     THREADS_LIST=(${PROFILE_THREADS:-64}); LAST_POINT_RUNS=1 ;;
   *) echo "❌ run_tpcc.sh: PROFILE=files or r3 only"; exit 1 ;;
 esac
+# Opt-in counters inside the throughput runs (R3_CALLS=1, TAU_MEM=1; the final-kernel
+# list of 2026-11-29): see counters_init in common.sh. Unset or 0, nothing changes.
+counters_init || exit 1
 KEY="tpcc_w$WH"
 BACKUP_DIR="$TAU_BACKUP_ROOT/benchbase/$MODE"
 for FS in $FS_GROUPS; do
@@ -163,7 +166,10 @@ for FS in $FS_GROUPS; do
     set_fpw "$FPW"
     db_fs_settings "$FS"
     SERVER_LOG="$OUT/${BLOCK}_server.log"
+    (( ! R3_CALLS && ! TAU_MEM )) || echo "counters: r3_calls=$R3_CALLS tau_mem=$TAU_MEM (opt-in, inside the throughput runs)"
+    taucount_start "$OUT/$BLOCK"
     db_start
+    r3c_start "$OUT/$BLOCK"
     [[ "$PROFILE" != r3 ]] || r3_begin "$BLOCK"
     echo "--> warm-up ${WARMUP_TIME} s, $WARMUP_TERMINALS terminals $(date -u +%T)"
     TERMINALS=$WARMUP_TERMINALS
@@ -186,16 +192,22 @@ for FS in $FS_GROUPS; do
       echo "--> $LABEL: ${RUNNING_TIME} s $(date -u +%T)"
       [[ "$PROFILE" != files ]] || files_begin "$LABEL"
       [[ "$PROFILE" != r3 ]] || r3_mark measure "$LABEL"
+      taumem_snap begin "$OUT/${LABEL}.taumem"
+      r3c_mark "measure_${LABEL}"
       tpcc_run "$LABEL" true "$RUNNING_TIME" 0 "$FPW"
+      r3c_mark "after_${LABEL}"
+      taumem_snap end "$OUT/${LABEL}.taumem"
       [[ "$PROFILE" != files ]] || files_end "$LABEL"
       [[ "$PROFILE" != r3 ]] || { r3_mark after "$LABEL"; r3_end; }
     done
+    r3c_stop
     unset runs
     case "$MODE" in
       postgres) echo "db_bytes_after $(q "SELECT pg_database_size('tpcc')")" > "$OUT/$BLOCK.size" ;;
       mysql)    echo "db_bytes_after $(du -sb "$MY_DATA/tpcc" | cut -f1)" > "$OUT/$BLOCK.size" ;;
     esac
     db_stop
+    taucount_stop
     umount_fs "$MOUNT_DIR"
     clear_fs $FS "$DEVICE"   # as run_main.sh: zfs pools exported, signatures wiped
   done
