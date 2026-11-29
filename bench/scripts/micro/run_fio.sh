@@ -155,6 +155,19 @@ print(",".join(reversed(groups)))' "$PIN_CPUS")
   # the mask goes back on any exit, also after a failed run
   trap '[[ -z $WQ_ORIG ]] || echo "$WQ_ORIG" | sudo tee "$WQ_MASK_FILE" > /dev/null' EXIT
 fi
+# TAU_PROBES=1 (opt-in, 2026-11-29): the tau probe counters (CONFIG_TAU_PROBE_TORN builds only:
+# /sys/module/tau_journal/parameters/tau_probe_*) at each run's start and after its umount, in <run>.probes;
+# a kernel without them records nothing. Unset or 0: as before.
+TAU_PROBES=${TAU_PROBES:-0}
+[[ $TAU_PROBES == 0 || $TAU_PROBES == 1 ]] || { echo "❌ TAU_PROBES is 0 or 1"; exit 1; }
+probes_snap() {  # <begin|end> <out>
+  (( TAU_PROBES )) || return 0
+  local f
+  { echo "== $1 $(date -u +%s.%N)"
+    for f in /sys/module/tau_journal/parameters/tau_probe_*; do [[ -r $f ]] && echo "${f##*/} $(cat "$f")"; done
+  } >> "$2" 2> /dev/null
+  return 0
+}
 R1_FSYNC_N=${R1_FSYNC_N:-1}
 R1_IDLE=${R1_IDLE:-}   # sparse: see r1 above; empty: R1_OPEN's F files of TOTAL_GB/F each, as before
 R1_MEM=${R1_MEM:-0}    # 1: the tau files and memory of every r1 run (see r1 above)
@@ -253,6 +266,7 @@ log_env "$RESULT_DIR/env.txt"
   echo "zfs_arc_max: $(cat /sys/module/zfs/parameters/zfs_arc_max 2>/dev/null)"
   echo "TOOL=$TOOL CONFIGS=$CONFIGS EXPS=$EXPS OPS=$OPS THREADS_LIST=$THREADS_LIST FILES_LIST=$FILES_LIST REPS=$REPS REPS_TOP=$REPS_TOP RAMP=$RAMP RUNTIME=$RUNTIME TOTAL_GB=$TOTAL_GB SETTLE=$SETTLE FSYNC_N=$FSYNC_N FIRST_MODE=$FIRST_MODE FRESH_PER=$FRESH_PER TAU_JOURNAL_GB=$TAU_JOURNAL_GB BW_LOG=$BW_LOG TOP_T=$TOP_T ZONED_CONFIGS=$ZONED_CONFIGS ZONED_DIST=$ZONED_DIST R1_FILES=$R1_FILES R1_OPEN=$R1_OPEN R1_FSYNC_N=$R1_FSYNC_N M3_TRACE=${M3_TRACE:-0}"
 } >> "$RESULT_DIR/env.txt"
+(( ! TAU_PROBES )) || echo "TAU_PROBES=1: the tau probe counters ($(ls /sys/module/tau_journal/parameters 2> /dev/null | grep -c '^tau_probe_') on this kernel) at each run's start and after its umount (<run>.probes)" >> "$RESULT_DIR/env.txt"
 (( ! PIN_T1 )) || echo "PIN_T1=1: T=1 runs: numactl --cpunodebind=$PIN_NODE --membind=$PIN_NODE (node $PIN_NODE: CPUs $PIN_CPUS); $WQ_MASK_FILE $PIN_MASK during the run (was $WQ_ORIG)" >> "$RESULT_DIR/env.txt"
 [[ $M3_OFFCPU != 1 ]] || echo "M3_OFFCPU=1: m3_offcpu_tau.bt $(md5sum < "$HERE/m3_offcpu_tau.bt" | cut -c1-8) in the M3 tracer (m3_phases.kernel.bt)" >> "$RESULT_DIR/env.txt"
 (( ! M3_CPU && ! M3_IO )) || echo "M3_CPU=$M3_CPU M3_IO=$M3_IO M3_PERF=$M3_PERF: $(basename "$M3_X") $(md5sum < "$M3_X" | cut -c1-8) in the M3 tracer (m3_phases.kernel.bt)$([[ $M3_PERF == 1 ]] && echo "; $PERF_BIN $("$PERF_BIN" --version 2> /dev/null) record -e cycles:k -F 999 --call-graph fp -k mono -p <tool>")" >> "$RESULT_DIR/env.txt"
@@ -517,6 +531,7 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
     for (( i = 0; i < 60; i++ )); do grep -q '^Attaching' "$out.taucount" 2>/dev/null && break; sleep 1; done
     sleep 1
   fi
+  rm -f "$out.probes"; probes_snap begin "$out.probes"
   d0=$(devstat); t0=$(date +%s.%N)
   if [[ $TOOL == atomicw ]]; then
     aw_args "$cfg" "$JOB" "$out" "$9"
@@ -567,6 +582,7 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
   sync -f "${10}"
   fs_umount "$cfg"
   t2=$(date +%s.%N); d2=$(devstat)
+  probes_snap end "$out.probes"
   (( ! ${#pin[@]} )) || echo "$WQ_ORIG" | sudo tee "$WQ_MASK_FILE" > /dev/null
   [[ ! -s $out.aff ]] || aff=$(cat "$out.aff")
   {
