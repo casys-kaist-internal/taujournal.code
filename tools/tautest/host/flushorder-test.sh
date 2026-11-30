@@ -2,7 +2,8 @@
 # Flush order (taudocs/plan.md §10): every crash state a volatile write cache
 # can leave, rebuilt from a dm-log-writes log and recovered (guest/flushorder.sh).
 #   usage: flushorder-test.sh [xfs|ext4|both] [cases, comma list] [fsyncs]
-# cases: append falloc subappend overwrite zero cpappend cpsub fsoverwrite fscpover
+# cases: append falloc subappend overwrite zero actzero growtrunc growfalloc growzero
+# cpappend cpsub fsoverwrite fscpover
 # reuse unlink truncate mapsplit fsmapsplit mapappend maplog logappend inoreuse
 # (default: all; fs* sync with fsync(2), the rest with fdatasync; the map*
 # and *log* cases need the segment map log, kernel plan.md §15 -- before it
@@ -29,7 +30,7 @@ cd "$(dirname "$0")" || exit 1
 . ./vm.sh
 
 FSLIST=${1:-both}
-CASES=${2:-append,falloc,subappend,overwrite,zero,cpappend,cpsub,fsoverwrite,fscpover,reuse,unlink,truncate,mapsplit,fsmapsplit,mapappend,maplog,logappend,inoreuse}
+CASES=${2:-append,falloc,subappend,overwrite,zero,actzero,growtrunc,growfalloc,growzero,cpappend,cpsub,fsoverwrite,fscpover,reuse,unlink,truncate,mapsplit,fsmapsplit,mapappend,maplog,logappend,inoreuse}
 N=${3:-24}
 [ "$FSLIST" = both ] && FSLIST="xfs ext4"
 CASES=${CASES//,/ }

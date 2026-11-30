@@ -24,6 +24,14 @@
 #              (FALLOC_FL_ZERO_RANGE) and rewritten through tau: ext4 keeps the
 #              blocks, unwritten, and the write goes home over the old data --
 #              old, zero or new, never half (kernel bug.md #83)
+#   actzero    zero, but each page's zero range made before the file is a tau
+#              file: one file per write, zeroed without tau, then opened with
+#              O_TAU_UNTORN (the activation) and rewritten -- old, zero or new
+#   growtrunc  8 KiB appends, each followed by a truncate that grows the file a
+#              page further and a plain file's fsync (a host log commit), then
+#              fdatasync: a page under the size is never a missing append
+#   growfalloc growtrunc, growing with fallocate (no KEEP_SIZE)
+#   growzero   growtrunc, growing with a zero range past EOF (no KEEP_SIZE)
 #   cpappend   append, journaled (tau_home 0), with a pause after each fsync: the
 #              previous tx is checkpointed before the next commit, whose record
 #              moves the tail past its home writes (bug.md #56)
@@ -115,7 +123,7 @@ cd "$(dirname "$0")" || exit 1
 
 FS=${1:-}; CASE=${2:-}; N=${3:-24}
 case "$FS" in ext4|xfs) ;; *) die "usage: $0 <ext4|xfs> <case> [fsyncs]" ;; esac
-case "$CASE" in append|falloc|subappend|overwrite|zero|reuse|unlink|truncate|cpappend|cpsub|fsoverwrite|fscpover|mapsplit|fsmapsplit|mapappend|maplog|logappend|inoreuse) ;; *) die "unknown case '$CASE'" ;; esac
+case "$CASE" in append|falloc|subappend|overwrite|zero|actzero|growtrunc|growfalloc|growzero|reuse|unlink|truncate|cpappend|cpsub|fsoverwrite|fscpover|mapsplit|fsmapsplit|mapappend|maplog|logappend|inoreuse) ;; *) die "unknown case '$CASE'" ;; esac
 case "$CASE" in	# a journal of two map blocks: one big write, or the log wrapping
 mapsplit|fsmapsplit|mapappend) GEOM=split ;;
 maplog|logappend) GEOM=log ;;
@@ -227,12 +235,16 @@ fi
 case "$CASE" in reuse|unlink|truncate|cpappend|inoreuse|mapappend|logappend)	# file 1 journaled, not written home
 	home=$(cat $P/tau_home 2>/dev/null || echo 1); tau_home 0 ;;
 esac
+case "$CASE" in cpappend|cpsub|fscpover)	# the pause checkpoints the previous tx: no wait for the file to go idle
+	[ -e $P/tau_cp_small_idle ] && { small_idle=$(cat $P/tau_cp_small_idle); echo 0 | sudo tee $P/tau_cp_small_idle >/dev/null; } ;;
+esac
 sudo sh -c "echo 0 > $P/tau_probe_seg_reuse_flush" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_seg_reused" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_maplog_wait" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_maplog_snapshot" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_jwrite_record; echo 0 > $P/tau_probe_record_noflush" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_home_blocks; echo 0 > $P/tau_probe_zero_sync" 2>/dev/null
+sudo sh -c "echo 0 > $P/tau_probe_act_fsync; echo 0 > $P/tau_probe_grow_commit" 2>/dev/null
 MNT_DEV=/dev/mapper/fo
 TAU_DEV=$MNT_DEV mkfs_mount "$FS"
 
@@ -331,17 +343,32 @@ if case == 'maplog':
             time.sleep(gap)	# journald's round writes the map blocks
     mark('end')
     sys.exit()
-if case == 'zero':		# not tau: home, with no copy in the journal
+if case in ('zero', 'actzero', 'growtrunc', 'growfalloc', 'growzero'):
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long)
+    def falloc(fd, mode, off, length):
+        if libc.fallocate(fd, mode, off, length):
+            raise OSError(ctypes.get_errno(), 'fallocate mode %#x' % mode)
     def zero_range(fd, off, length):
-        if libc.fallocate(fd, 0x10, off, length):
-            raise OSError(ctypes.get_errno(), 'fallocate ZERO_RANGE')
+        falloc(fd, 0x10, off, length)
+if case == 'zero':		# not tau: home, with no copy in the journal
     with open(path, 'wb') as f:
         f.write(b''.join(page(j + 1, 0) for j in range(32)))
         f.flush()
         os.fsync(f.fileno())
+if case == 'actzero':		# not tau, and not opened as tau before the run
+    for k in range(1, n + 1):
+        with open('%s.a%02d' % (path, k), 'wb') as f:
+            f.write(b''.join(page(100 * k + j + 1, 0) for j in range(4)))
+            f.flush()
+            os.fsync(f.fileno())
+if case.startswith('grow'):	# page 0 not tau; a plain file whose fsync commits the host log
+    with open(path, 'wb') as f:
+        f.write(page(1, 0))
+        f.flush()
+        os.fsync(f.fileno())
+    pfd = os.open(path + '.plain', os.O_RDWR | os.O_CREAT, 0o644)
 fd = os.open(path, os.O_RDWR | os.O_CREAT | 0o40000000, 0o644)
 if pre:		# not tau: its fsync commits the host's running tx
     pfd = os.open(path + '.plain', os.O_RDWR | os.O_CREAT, 0o644)
@@ -364,6 +391,35 @@ elif case in ('unlink', 'truncate'):
 sync(fd)
 os.sync()			# the setup is durable before the first check
 ready()
+if case == 'actzero':
+    for k in range(1, n + 1):
+        name = '%s.a%02d' % (path, k)
+        g = os.open(name, os.O_RDWR)
+        zero_range(g, 0, 8192)	# a plain file's: unwritten in place on ext4
+        os.close(g)
+        g = os.open(name, os.O_RDWR | 0o40000000)	# the activation
+        os.pwrite(g, page(100 * k + 1, 1), 0)
+        sync(g)
+        mark('fsync-%d' % k)
+        os.close(g)
+    mark('end')
+    sys.exit()
+if case.startswith('grow'):
+    P = 8192
+    for k in range(1, n + 1):
+        os.pwrite(fd, page(k, 1), (2 * k - 1) * P)	# no fsync
+        if case == 'growtrunc':
+            os.ftruncate(fd, (2 * k + 1) * P)
+        elif case == 'growfalloc':
+            falloc(fd, 0, 2 * k * P, P)
+        else:
+            zero_range(fd, 2 * k * P, P)
+        os.pwrite(pfd, page(k, 2), 0)
+        os.fsync(pfd)		# the host log commits the new size
+        sync(fd)
+        mark('fsync-%d' % k)
+    mark('end')
+    sys.exit()
 if case == 'reuse':
     import time
     def blk(k, tag, size):
@@ -517,6 +573,8 @@ records=$(cat $P/tau_probe_jwrite_record 2>/dev/null)
 noflush=$(cat $P/tau_probe_record_noflush 2>/dev/null)
 homes=$(cat $P/tau_probe_home_blocks 2>/dev/null)
 zsync=$(cat $P/tau_probe_zero_sync 2>/dev/null)
+actfs=$(cat $P/tau_probe_act_fsync 2>/dev/null)
+growc=$(cat $P/tau_probe_grow_commit 2>/dev/null)
 sudo umount "$TAU_MNT"
 sudo dmsetup remove fo || die "dmsetup remove"
 echo 0 | sudo tee $P/tau_record_fua_only >/dev/null
@@ -532,6 +590,7 @@ if [ -e $P/tau_maplog_len ]; then
 	echo "$mllen" | sudo tee $P/tau_maplog_len >/dev/null
 fi
 case "$CASE" in reuse|unlink|truncate|cpappend|inoreuse|mapappend|logappend) tau_home "$home" ;; esac
+[ -n "${small_idle:-}" ] && echo "$small_idle" | sudo tee $P/tau_cp_small_idle >/dev/null
 if [ "$CASE" = unlink ] || [ "$CASE" = truncate ] || [ -n "$GEOM" ] || [ "$CASE" = inoreuse ]; then
 	echo "$small_tx" | sudo tee $P/tau_cp_small_tx >/dev/null
 	echo "$tx_age" | sudo tee $P/tau_max_transaction_age >/dev/null
@@ -551,8 +610,11 @@ case "$CASE" in fsmapsplit|mapappend)
 		exit 3
 	fi ;;
 esac
-if [ "$CASE" = zero ]; then
-	echo "== zero: blocks written home: ${homes:-?}, zero ranges that committed the host log: ${zsync:-? (not in this kernel)} =="
+case "$CASE" in grow*)
+	echo "== $CASE: grows that committed the running tx first: ${growc:-? (not in this kernel)}, blocks written home: ${homes:-?} ==" ;;
+esac
+if [ "$CASE" = zero ] || [ "$CASE" = actzero ]; then
+	echo "== $CASE: blocks written home: ${homes:-?}, zero ranges that committed the host log: ${zsync:-? (not in this kernel)}, activations made durable first: ${actfs:-? (not in this kernel)} =="
 	if [ "${homes:-0}" -lt $((N * 2)) ]; then
 		echo "RESULT: INCONCLUSIVE (the rewrites did not go home)"
 		cleanup
@@ -815,11 +877,53 @@ if case == 'unlink':
         print("OK file 1 %s, file 2 %d rewrites (durable %d)" %
               ("gone" if m1 < 0 else "%d" % m1, m2, durable))
     sys.exit()
+P = 8192
+if case == 'actzero':
+    m = 0
+    for k in range(1, n + 1):
+        try:
+            d = open('%s.a%02d' % (path, k), 'rb').read()
+        except FileNotFoundError:
+            print("BAD file %d missing" % k); sys.exit()
+        old = [page(100 * k + j + 1, 0) for j in range(4)]
+        if len(d) != 4 * P or any(d[j*P:(j+1)*P] != old[j] for j in range(1, 4)):
+            print("BAD file %d: size %d, or a page it did not write changed" % (k, len(d))); sys.exit()
+        b = d[:P]
+        if b == page(100 * k + 1, 1):
+            m += 1
+        elif k <= durable:
+            print("BAD file %d: its fsync'd write gone (durable %d)" % (k, durable)); sys.exit()
+        elif b not in (old[0], b'\0' * P):
+            print("BAD file %d: its write half there (durable %d)" % (k, durable)); sys.exit()
+    print("OK %d writes (durable %d)" % (m, durable))
+    sys.exit()
 try:
     data = open(path, 'rb').read()
 except FileNotFoundError:
     print("BAD file missing (durable %d)" % durable); sys.exit()
-P = 8192
+if case.startswith('grow'):
+    zero = b'\0' * P
+    if len(data) % P or len(data) < P or data[:P] != page(1, 0):
+        print("BAD size %d, or page 0 changed (durable %d)" % (len(data), durable)); sys.exit()
+    m = 0
+    for s in range(1, len(data) // P):
+        b = data[s*P:(s+1)*P]
+        if s % 2 == 0:
+            if b != zero:
+                print("BAD the grown page %d not zero (durable %d)" % (s, durable)); sys.exit()
+            continue
+        k = (s + 1) // 2
+        if b == page(k, 1) and m == k - 1:
+            m = k
+        elif b == zero:
+            print("BAD append %d missing under the size %d (durable %d)" % (k, len(data), durable)); sys.exit()
+        else:
+            print("BAD append %d torn or out of order (durable %d)" % (k, durable)); sys.exit()
+    if m < durable:
+        print("BAD %d of %d fsync'd appends there" % (m, durable))
+    else:
+        print("OK %d appends, size %d (durable %d)" % (m, len(data), durable))
+    sys.exit()
 if case == 'subappend':
     full = b'A' * 100 + b''.join(bytes([0x40 + k % 60]) * 100 for k in range(1, n + 1))
     m = (len(data) - 100) // 100
