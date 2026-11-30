@@ -102,6 +102,24 @@ REPS=${REPS:-1}
 REPS_TOP=${REPS_TOP:-3}
 RAMP=${RAMP:-10}
 RUNTIME=${RUNTIME:-180}
+# WARMUP_GIB (opt-in, the user's warm-up rule of 2026-11-30): the overwrite runs (e1, sync1, zoned, e2, kcheck,
+# gate, r1) warm up by volume instead of RAMP s: the window starts once the threads together have written
+# WARMUP_GIB GiB (atomicw --warmup-bytes; <run>.info warmup_s, warmup_bytes), the same volume for every
+# configuration. WARMUP_GIB_T="T:GiB ..." sets it per thread count (e.g. "8:320"); WARMUP_MAX s caps the
+# warm-up (atomicw notes a cut). The ramp's device snapshot and the tracers start at the window. Unset: RAMP.
+WARMUP_GIB=${WARMUP_GIB:-} WARMUP_GIB_T=${WARMUP_GIB_T:-} WARMUP_MAX=${WARMUP_MAX:-1800}
+if [[ -n $WARMUP_GIB ]]; then
+  [[ $WARMUP_GIB =~ ^[0-9]+$ ]] && (( WARMUP_GIB > 0 )) || { echo "❌ WARMUP_GIB is a whole number of GiB"; exit 1; }
+  [[ $TOOL == atomicw ]] || { echo "❌ WARMUP_GIB needs TOOL=atomicw"; exit 1; }
+  for x in $WARMUP_GIB_T; do [[ $x =~ ^[0-9]+:[0-9]+$ ]] || { echo "❌ WARMUP_GIB_T entries are T:GiB"; exit 1; }; done
+  [[ $WARMUP_MAX =~ ^[0-9]+$ ]] && (( WARMUP_MAX > 0 )) || { echo "❌ WARMUP_MAX is seconds"; exit 1; }
+fi
+warm_gib() {  # <threads>: the run's warm-up volume (GiB), nothing without WARMUP_GIB
+  local x g=$WARMUP_GIB
+  [[ -n $g ]] || return 0
+  for x in $WARMUP_GIB_T; do [[ ${x%%:*} == "$1" ]] && g=${x#*:}; done
+  echo "$g"
+}
 TOTAL_GB=${TOTAL_GB:-128}
 SETTLE=${SETTLE:-300}
 FSYNC_N=${FSYNC_N:-64}
@@ -269,7 +287,7 @@ log_env "$RESULT_DIR/env.txt"
   sysctl vm.dirty_ratio vm.dirty_background_ratio vm.dirty_bytes vm.dirty_background_bytes \
     vm.dirty_expire_centisecs vm.dirty_writeback_centisecs
   echo "zfs_arc_max: $(cat /sys/module/zfs/parameters/zfs_arc_max 2>/dev/null)"
-  echo "TOOL=$TOOL CONFIGS=$CONFIGS EXPS=$EXPS OPS=$OPS THREADS_LIST=$THREADS_LIST FILES_LIST=$FILES_LIST REPS=$REPS REPS_TOP=$REPS_TOP RAMP=$RAMP RUNTIME=$RUNTIME TOTAL_GB=$TOTAL_GB SETTLE=$SETTLE FSYNC_N=$FSYNC_N FIRST_MODE=$FIRST_MODE FRESH_PER=$FRESH_PER TAU_JOURNAL_GB=$TAU_JOURNAL_GB BW_LOG=$BW_LOG TOP_T=$TOP_T ZONED_CONFIGS=$ZONED_CONFIGS ZONED_DIST=$ZONED_DIST R1_FILES=$R1_FILES R1_OPEN=$R1_OPEN R1_FSYNC_N=$R1_FSYNC_N M3_TRACE=${M3_TRACE:-0}"
+  echo "TOOL=$TOOL CONFIGS=$CONFIGS EXPS=$EXPS OPS=$OPS THREADS_LIST=$THREADS_LIST FILES_LIST=$FILES_LIST REPS=$REPS REPS_TOP=$REPS_TOP RAMP=$RAMP WARMUP_GIB=$WARMUP_GIB WARMUP_GIB_T=\"$WARMUP_GIB_T\" WARMUP_MAX=$WARMUP_MAX RUNTIME=$RUNTIME TOTAL_GB=$TOTAL_GB SETTLE=$SETTLE FSYNC_N=$FSYNC_N FIRST_MODE=$FIRST_MODE FRESH_PER=$FRESH_PER TAU_JOURNAL_GB=$TAU_JOURNAL_GB BW_LOG=$BW_LOG TOP_T=$TOP_T ZONED_CONFIGS=$ZONED_CONFIGS ZONED_DIST=$ZONED_DIST R1_FILES=$R1_FILES R1_OPEN=$R1_OPEN R1_FSYNC_N=$R1_FSYNC_N M3_TRACE=${M3_TRACE:-0}"
 } >> "$RESULT_DIR/env.txt"
 (( ! TAU_USAGE )) || echo "TAU_USAGE=1: tau runs sample tau_journal_usage every second (<run>.jusage)" >> "$RESULT_DIR/env.txt"
 (( ! TAU_PROBES )) || echo "TAU_PROBES=1: the tau probe counters ($(ls /sys/module/tau_journal/parameters 2> /dev/null | grep -c '^tau_probe_') on this kernel) at each run's start and after its umount (<run>.probes)" >> "$RESULT_DIR/env.txt"
@@ -513,9 +531,10 @@ aw_args() {  # <config> <job text> <out prefix> <mode time|size>
 # the caller. The device counters are read at the start, after the ramp and
 # after the umount.
 run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> <mode> <dir>
-  local cfg=$1 out=$RESULT_DIR/runs/$LABEL mark t0 t1 t2 d0 d1 d2 pid ramp=0 memo=0 tcpid="" i pin=() aff=""
+  local cfg=$1 out=$RESULT_DIR/runs/$LABEL mark t0 t1 t2 d0 d1 d2 pid ramp=0 memo=0 tcpid="" i pin=() aff="" wgib=""
   [[ $9 != time ]] || ramp=$(grep -m1 '^ramp_time=' <<< "$JOB" | cut -d= -f2)
   ramp=${ramp:-0}
+  if [[ $9 == time && $3 == overwrite && $TOOL == atomicw ]]; then wgib=$(warm_gib "$4"); fi
   if [[ $R1_MEM == 1 && $2 == r1 ]]; then memo=1; fi
   if (( PIN_T1 && $4 == 1 )); then   # PIN_T1: from the remount to the umount
     pin=(numactl --cpunodebind="$PIN_NODE" --membind="$PIN_NODE")
@@ -525,6 +544,8 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
   drop_caches > /dev/null
   fs_mount "$cfg"
   echo "$JOB" > "$out.fio"
+  [[ -z $wgib ]] || echo "# warm-up: ${wgib} GiB written by all the jobs (WARMUP_GIB, atomicw --warmup-bytes), not ramp_time" >> "$out.fio"
+  rm -f "$out.wmark"
   mark="fio-run-$LABEL-$RANDOM"
   kmark "$mark"
   rm -f "$out.dramp" "$out.fds"
@@ -541,6 +562,7 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
   d0=$(devstat); t0=$(date +%s.%N)
   if [[ $TOOL == atomicw ]]; then
     aw_args "$cfg" "$JOB" "$out" "$9"
+    [[ -z $wgib ]] || AWARGS+=(--warmup-bytes "${wgib}g" --warmup-max "$WARMUP_MAX" --mark "$out.wmark")
     echo "${pin[*]}${pin[*]:+ }$AW ${AWARGS[*]}" > "$out.cmd"
     "$AW" --csv-header > "$out.aw.csv"
     "${pin[@]}" "$AW" "${AWARGS[@]}" >> "$out.aw.csv" 2> "$out.err" &
@@ -551,6 +573,13 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
     "${pin[@]}" fio --output-format=json --output="$out.json" "$out.fio" 2> "$out.err" &
   fi
   pid=$!
+  wait_ramp() {   # in a background subshell: until the measured window starts
+    if [[ -n $wgib ]]; then
+      while [[ ! -e $out.wmark ]]; do [[ -d /proc/$pid ]] || exit 0; sleep 0.1; done
+    else
+      sleep "$ramp"
+    fi
+  }
   rm -f "$out.aff" "$out.jusage"
   if (( TAU_USAGE )) && [[ $cfg == tau-* ]]; then   # the journal's usage each second while the tool runs
     ( while [[ -d /proc/$pid ]]; do
@@ -563,19 +592,19 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
   fi
   local trp="" perfp=""
   if [[ "${M3_TRACE:-0}" == 1 ]]; then   # EVAL_PLAN M3: the run's fsync phases, after the ramp
-    ( sleep "$ramp"; exec sudo env BPFTRACE_MAX_MAP_KEYS=100000 bpftrace "$M3_BT" "$pid" "$DEVT" ) \
+    ( wait_ramp; exec sudo env BPFTRACE_MAX_MAP_KEYS=100000 bpftrace "$M3_BT" "$pid" "$DEVT" ) \
       > "$out.m3" 2>&1 &
     trp=$!
   fi
   if [[ ${M3_PERF:-0} == 1 ]]; then   # the kernel stacks; perf ends when the tool exits
-    ( sleep $(( ramp > 3 ? ramp : 3 )); exec sudo "$PERF_BIN" record -e cycles:k -F 999 --call-graph fp -k mono \
+    ( if [[ -n $wgib ]]; then wait_ramp; else sleep $(( ramp > 3 ? ramp : 3 )); fi; exec sudo "$PERF_BIN" record -e cycles:k -F 999 --call-graph fp -k mono \
         -p "$pid" -o "$out.perf.data" ) > "$out.perf.log" 2>&1 &
     perfp=$!
   fi
-  (( ramp == 0 )) || ( sleep "$ramp"; devstat > "$out.dramp" ) &
-  if (( memo && ramp )); then ( sleep "$ramp"; r1_mem ramp "$out" ) & fi
+  if (( ramp )) || [[ -n $wgib ]]; then ( wait_ramp; devstat > "$out.dramp" ) & fi
+  if (( memo )) && { (( ramp )) || [[ -n $wgib ]]; }; then ( wait_ramp; r1_mem ramp "$out" ) & fi
   if [[ $cfg == tau-* ]]; then   # which of fio's open files carry O_TAU_UNTORN
-    ( sleep $(( ramp + 5 )); sudo env MNT="$MOUNT_DIR" P="$pid" bash -c '
+    ( wait_ramp; sleep 5; sudo env MNT="$MOUNT_DIR" P="$pid" bash -c '
         n=0; tau=0
         for fd in /proc/$P/fd/*; do
           t=$(readlink "$fd" 2>/dev/null) || continue
@@ -608,12 +637,13 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
     echo "elapsed_total_s=$(awk -v a="$t0" -v b="$t2" 'BEGIN { printf "%.1f", b - a }')"
     echo "dev_start=$d0"
     [[ ! -s $out.dramp ]] || echo "dev_ramp=$(cat "$out.dramp")"
+    [[ ! -s $out.wmark ]] || cat "$out.wmark"
     echo "dev_fio_end=$d1"
     echo "dev_end=$d2"
     [[ ! -s $out.fds ]] || cat "$out.fds"
   } > "$out.info"
   klines "$mark" | grep -E 'Tau_Daemon|TAU|tau_|fio-run' > "$out.tau" || true
-  rm -f "$out.fds" "$out.dramp" "$out.aff"
+  rm -f "$out.fds" "$out.dramp" "$out.aff" "$out.wmark"
   python3 "$HERE/fio_report.py" row "$out" >> "$CSV"
   echo "    $LABEL: $(python3 "$HERE/fio_report.py" brief "$out") $(date -u +%T)"
 }

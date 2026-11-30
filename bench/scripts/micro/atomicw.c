@@ -28,6 +28,10 @@
  *   append     files recreated empty; sequential appends, round-robin over
  *              the thread's files
  * overwrite is time based: --warmup s not counted, --duration s measured.
+ * --warmup-bytes B (overwrite) warms up by volume instead: the window starts
+ * when the threads together have committed B bytes (at most --warmup-max s,
+ * default 1800); --mark FILE is written then (warmup_s, warmup_bytes,
+ * warmup_target), and the timeline's header gives the warm-up's seconds.
  * The others are size based (every page of the files written once, the
  * window is the whole run until the last thread ends); --time-based measures
  * them for --duration s instead (stopping early if a thread runs out).
@@ -133,15 +137,18 @@ static struct {
 	const char *dir, *dev, *hist_path, *tl_path, *label, *fmt;
 	enum pattern pattern;
 	enum wmode mode;
+	const char *mark_path;
 	int threads, files, write_files, warmup, duration, tau_check, use_fsync, prepare, zoned, time_based, batch;
-	uint64_t total, unit, file_size, file_units, seed;
+	int warmup_max;
+	uint64_t total, unit, file_size, file_units, seed, warmup_bytes;
 } o = {
-	.threads = 1, .files = 64, .warmup = 10, .duration = 180, .tau_check = 1, .batch = 64,
+	.threads = 1, .files = 64, .warmup = 10, .duration = 180, .tau_check = 1, .batch = 64, .warmup_max = 1800,
 	.total = 128ULL << 30, .unit = 16384, .seed = 1, .label = "", .fmt = "f%03d",
 };
 
 static _Atomic uint64_t m_start = UINT64_MAX, m_end = UINT64_MAX, exhaust_ns = UINT64_MAX;
 static _Atomic int stop_flag;
+static _Atomic uint64_t w_pages;	/* --warmup-bytes: pages committed since the start */
 static uint64_t t_start;
 static pthread_barrier_t barrier;
 
@@ -522,6 +529,8 @@ static void *worker(void *arg)
 				t->dirty[j] = 0;
 			}
 		uint64_t c = now_ns();
+		if (o.warmup_bytes)
+			atomic_fetch_add_explicit(&w_pages, (uint64_t)k, memory_order_relaxed);
 		size_t sec = (size_t)((c - t_start) / 1000000000ULL);
 		if (sec < tl_len)
 			t->tl[sec] += (uint64_t)k;
@@ -560,6 +569,7 @@ static void usage(void)
 		"usage: atomicw --dir DIR --pattern overwrite|prealloc|hole|append [--mode raw|tau|app]\n"
 		"  [--threads T] [--files F] [--write-files N] [--file-fmt f%%03d] [--total 128G] [--unit 16384]\n"
 		"  [--batch 64] [--dist uniform|zoned] [--warmup 10] [--duration 180] [--time-based]\n"
+		"  [--warmup-bytes 64G [--warmup-max 1800] [--mark FILE]]\n"
 		"  [--seed 1] [--dev nvme0c0n1] [--fsync] [--no-tau-check]\n"
 		"  [--hist FILE] [--timeline FILE] [--label TEXT] [--prepare] [--csv-header]\n");
 	exit(2);
@@ -640,6 +650,7 @@ int main(int argc, char **argv)
 		{ "label", 1, 0, 'l' }, { "prepare", 0, 0, 'P' }, { "csv-header", 0, 0, 'C' },
 		{ "mode", 1, 0, 'm' }, { "batch", 1, 0, 'b' }, { "dist", 1, 0, 'z' },
 		{ "time-based", 0, 0, 'B' }, { "file-fmt", 1, 0, 'n' }, { "write-files", 1, 0, 'W' },
+		{ "warmup-bytes", 1, 0, 'X' }, { "warmup-max", 1, 0, 'M' }, { "mark", 1, 0, 'K' },
 		{ 0, 0, 0, 0 }
 	};
 	const char *pat = NULL;
@@ -678,6 +689,9 @@ int main(int argc, char **argv)
 			break;
 		case 'B': o.time_based = 1; break;
 		case 'n': o.fmt = optarg; break;
+		case 'X': o.warmup_bytes = parse_size(optarg); break;
+		case 'M': o.warmup_max = atoi(optarg); break;
+		case 'K': o.mark_path = optarg; break;
 		default: usage();
 		}
 	}
@@ -707,9 +721,12 @@ int main(int argc, char **argv)
 	int fw = o.write_files ? o.write_files : o.files;
 	if (fw < o.threads && (o.threads % fw || o.pattern == P_APPEND))
 		die("with fewer files than threads, threads must be a multiple of files (not append)");
+	if (o.warmup_bytes && (o.pattern != P_OVERWRITE || o.warmup_max < 1))
+		die("--warmup-bytes is for overwrite, with --warmup-max of 1 s or more");
 	if (o.mode == M_TAU && o.tau_check)
 		tau_check();
 	int size_based = o.pattern != P_OVERWRITE && !o.time_based;
+	uint64_t warm_done = 0;
 
 	if (o.pattern == P_OVERWRITE)
 		check_files();
@@ -755,6 +772,35 @@ int main(int argc, char **argv)
 			if (th[i].finish > last)
 				last = th[i].finish;
 		atomic_store(&m_end, last);
+	} else if (o.warmup_bytes) {	/* overwrite: the window starts at the volume */
+		pthread_barrier_wait(&barrier);
+		uint64_t cap = t_start + (uint64_t)o.warmup_max * 1000000000ULL;
+		for (;;) {
+			if (atomic_load(&w_pages) * o.unit >= o.warmup_bytes || now_ns() >= cap)
+				break;
+			struct timespec ts = { 0, 2000000L };
+			nanosleep(&ts, NULL);
+		}
+		uint64_t ms = now_ns();
+		warm_done = atomic_load(&w_pages) * o.unit;
+		atomic_store(&m_end, ms + (uint64_t)o.duration * 1000000000ULL);
+		atomic_store(&m_start, ms);
+		have_dev = read_devstat(d0) == 0;
+		cpu_sample(&cp0, &cb0, &ct0);
+		if (o.mark_path) {
+			FILE *f = fopen(o.mark_path, "w");
+			if (f) {
+				fprintf(f, "warmup_s=%.3f\nwarmup_bytes=%" PRIu64 "\nwarmup_target=%" PRIu64 "\n",
+					(ms - t_start) / 1e9, warm_done, o.warmup_bytes);
+				fclose(f);
+			}
+		}
+		sleep_until(atomic_load(&m_end));
+		read_devstat(d1);
+		cpu_sample(&cp1, &cb1, &ct1);
+		atomic_store(&stop_flag, 1);
+		for (int i = 0; i < o.threads; i++)
+			pthread_join(th[i].tid, NULL);
 	} else {
 		atomic_store(&m_start, t_start + (uint64_t)o.warmup * 1000000000ULL);
 		atomic_store(&m_end, t_start + (uint64_t)(o.warmup + o.duration) * 1000000000ULL);
@@ -808,6 +854,9 @@ int main(int argc, char **argv)
 			snprintf(notes + strlen(notes), sizeof(notes) - strlen(notes),
 				 "%spages %" PRIu64 " of %" PRIu64, notes[0] ? "; " : "", pages, want);
 	}
+	if (o.warmup_bytes && warm_done < o.warmup_bytes)
+		snprintf(notes + strlen(notes), sizeof(notes) - strlen(notes), "%swarm-up cut at %d s: %.1f of %.1f GiB",
+			 notes[0] ? "; " : "", o.warmup_max, warm_done / 1073741824.0, o.warmup_bytes / 1073741824.0);
 	if (o.use_fsync)
 		strncat(notes, notes[0] ? "; fsync" : "fsync", sizeof(notes) - strlen(notes) - 1);
 	if (!have_dev)
@@ -843,8 +892,12 @@ int main(int argc, char **argv)
 	if (o.tl_path) {
 		FILE *f = fopen(o.tl_path, "w");
 		if (f) {
-			fprintf(f, "# second pages (warm-up %d s, window %s)\n", size_based ? 0 : o.warmup,
-				size_based ? "whole run" : "duration");
+			if (o.warmup_bytes)
+				fprintf(f, "# second pages (warm-up %.1f s, %.1f GiB written, window duration)\n",
+					(ms - t_start) / 1e9, warm_done / 1073741824.0);
+			else
+				fprintf(f, "# second pages (warm-up %d s, window %s)\n", size_based ? 0 : o.warmup,
+					size_based ? "whole run" : "duration");
 			uint64_t endt = me - t_start;
 			for (size_t s = 0; s < tl_len && s * 1000000000ULL < endt + 200000000ULL; s++)
 				fprintf(f, "%zu %" PRIu64 "\n", s, tl[s]);

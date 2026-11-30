@@ -43,7 +43,8 @@ COLS = ["exp", "config", "op", "threads", "files", "fdatasync_n", "dist", "rep",
         "tau_used_max_mb", "tau_running_max",
         "write_files", "cpu_proc_us_per_page", "cpu_host_us_per_page", "host_busy_pct", "slab_mb",
         "sunreclaim_mb", "tau_full_s", "pin", "probe_wr_inplace", "probe_wr_all", "probe_inplace_ratio",
-        "probe_home_ratio", "probe_check", "tau_fill_s", "tau_fill_src", "tau_usage_n", "tau_used_max_pct"]
+        "probe_home_ratio", "probe_check", "tau_fill_s", "tau_fill_src", "tau_usage_n", "tau_used_max_pct",
+        "warmup_s", "warmup_gib"]
 ORDER = ["EXT4_Raw", "XFS_Raw", "EXT4_App", "XFS_App", "EXT4_Data", "ZFS", "tau-EXT4", "tau-XFS"]
 EXPS = ["e1", "e2", "sync1", "zoned", "bytes", "gate", "kcheck", "r1"]
 OPS = ["overwrite", "prealloc", "hole", "append"]
@@ -260,14 +261,29 @@ def fill_cols(r, prefix, inf, tl):
 
 
 def ramp_s(prefix):
-    """the job's ramp_time (s), 0 without one"""
+    """the run's warm-up (s): atomicw's when it warmed up by volume (<prefix>.info warmup_s, run_fio.sh WARMUP_GIB),
+    else the job's ramp_time, 0 without one"""
+    w = info(prefix).get("warmup_s") if Path(prefix + ".info").exists() else None
+    if w:
+        return float(w)
     p = Path(prefix + ".fio")
     m = re.search(r"^ramp_time=(\d+)", p.read_text(), re.M) if p.exists() else None
     return int(m.group(1)) if m else 0
 
 
+def warm_cols(r, prefix, inf):
+    """warmup_s: the window's start in seconds from the tool's start (a volume warm-up's actual time, else the job's
+    ramp_time for time-based runs); warmup_gib: the volume written before the window (WARMUP_GIB runs only)"""
+    if inf.get("warmup_s"):
+        r["warmup_s"] = "%.1f" % float(inf["warmup_s"])
+        r["warmup_gib"] = "%.1f" % (int(inf.get("warmup_bytes") or 0) / 2**30)
+    elif r.get("mode") == "time":
+        r["warmup_s"] = "%.0f" % ramp_s(prefix)
+
+
 def tau_cols(r, prefix):
     inf = info(prefix)
+    warm_cols(r, prefix, inf)
     r["tau_fds"] = inf.get("tau_fds", "")
     r["pin"] = inf.get("pin", "")
     probe_cols(r, prefix)
@@ -297,6 +313,8 @@ def brief(prefix):
         r.get("dev_bytes_per_16k") or "-")
     if r["mode"] == "size":
         s += ", %s s" % r["runtime_s"]
+    if r.get("warmup_gib"):
+        s += ", warm-up %s GiB in %s s" % (r["warmup_gib"], r["warmup_s"])
     if r["config"].startswith("tau-"):
         s += ", fds %s, journal max %s MB" % (r["tau_fds"] or "?", r.get("tau_used_max_mb") or "-")
         if r.get("tau_fill_s"):
@@ -318,8 +336,8 @@ def aw_series(prefix):
     """KiB/s per second from atomicw's timeline (pages per second since the
     start), the warm-up left out like fio's logs"""
     lines = Path(prefix + ".tl").read_text().splitlines()
-    m = re.search(r"warm-up (\d+) s", lines[0]) if lines else None
-    warm = int(m.group(1)) if m else 0
+    m = re.search(r"warm-up ([\d.]+) s", lines[0]) if lines else None
+    warm = float(m.group(1)) if m else 0
     unit = 16
     a = Path(prefix + ".aw.csv")
     if a.exists():
