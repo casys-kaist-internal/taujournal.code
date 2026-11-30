@@ -44,7 +44,7 @@ COLS = ["exp", "config", "op", "threads", "files", "fdatasync_n", "dist", "rep",
         "write_files", "cpu_proc_us_per_page", "cpu_host_us_per_page", "host_busy_pct", "slab_mb",
         "sunreclaim_mb", "tau_full_s", "pin", "probe_wr_inplace", "probe_wr_all", "probe_inplace_ratio",
         "probe_home_ratio", "probe_check", "tau_fill_s", "tau_fill_src", "tau_usage_n", "tau_used_max_pct",
-        "warmup_s", "warmup_gib"]
+        "warmup_s", "warmup_gib", "iops_w60", "iops_w120"]
 ORDER = ["EXT4_Raw", "XFS_Raw", "EXT4_App", "XFS_App", "EXT4_Data", "ZFS", "tau-EXT4", "tau-XFS"]
 EXPS = ["e1", "e2", "sync1", "zoned", "bytes", "gate", "kcheck", "r1"]
 OPS = ["overwrite", "prealloc", "hole", "append"]
@@ -281,9 +281,28 @@ def warm_cols(r, prefix, inf):
         r["warmup_s"] = "%.0f" % ramp_s(prefix)
 
 
+def win_cols(r, prefix):
+    """iops_w60, iops_w120: write IOPS over the first 60 and 120 s of the measured window, from atomicw's timeline
+    (pages per second since the tool's start; the window starts at the warm-up's end, its partial first second left
+    out). Time-based runs only; for a shorter window than the 180-s one measured (the user, 2026-11-30)"""
+    tl = Path(prefix + ".tl")
+    if r.get("mode") != "time" or not tl.exists():
+        return
+    lines = tl.read_text().splitlines()
+    m = re.search(r"warm-up ([\d.]+) s", lines[0]) if lines else None
+    if not m:
+        return
+    v = [int(x.split()[1]) for x in lines[1:] if len(x.split()) == 2]
+    s = int(float(m.group(1))) + 1
+    for n in (60, 120):
+        if len(v) >= s + n:
+            r["iops_w%d" % n] = "%.0f" % (sum(v[s:s + n]) / n)
+
+
 def tau_cols(r, prefix):
     inf = info(prefix)
     warm_cols(r, prefix, inf)
+    win_cols(r, prefix)
     r["tau_fds"] = inf.get("tau_fds", "")
     r["pin"] = inf.get("pin", "")
     probe_cols(r, prefix)
@@ -315,6 +334,8 @@ def brief(prefix):
         s += ", %s s" % r["runtime_s"]
     if r.get("warmup_gib"):
         s += ", warm-up %s GiB in %s s" % (r["warmup_gib"], r["warmup_s"])
+    if r.get("iops_w60"):
+        s += ", first 60/120 s %s/%s IOPS" % (r["iops_w60"], r.get("iops_w120") or "-")
     if r["config"].startswith("tau-"):
         s += ", fds %s, journal max %s MB" % (r["tau_fds"] or "?", r.get("tau_used_max_mb") or "-")
         if r.get("tau_fill_s"):
