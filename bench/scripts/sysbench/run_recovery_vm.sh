@@ -41,10 +41,17 @@
 # MAX_WAL_SIZE (PG only, e.g. 1200MB): max_wal_size for this run instead of api.sh's
 # PG_MAX_WAL_SIZE (16GB for FPW on and off), e.g. to give FPW off FPW on's checkpoint
 # interval; the labels then end in _wal<size>.
+# REPORT_INTERVAL (s, default 10): sysbench's --report-interval for the warm-up, the load and
+# the post-restart load (1 for a per-second TPS series).
+# POST_LOAD (s, CRASH_MODE=vm only, default none): after the DB start that follows the crash,
+# the same load again for POST_LOAD s (its log <label>.postload.log), so the series runs on
+# until throughput is back. Each system-crash trial's .times also gets the host's epochs for
+# the series: load_start_epoch, crash_epoch, reboot_epoch, mount_start/end_epoch,
+# db_start_epoch, db_ready_epoch and, with POST_LOAD, postload_start/end_epoch.
 # Usage: [FS_GROUPS=ext4 FS_FPWON=ext4 FS_FPWOFF=] [CRASH_TIMES="300 304 308"]
 #        [WARMUP_TIME=600] [WORKLOAD=oltp_write_only] [IMAGE_KEY=t16_r32000000]
 #        [CRASH_MODE=vm|app] [APP_TRACE=1] [TRACE_LEAD=3] [MAX_WAL_SIZE=<n>MB|<n>GB]
-#        run_recovery_vm.sh <postgres|mysql>
+#        [REPORT_INTERVAL=10] [POST_LOAD=<s>] run_recovery_vm.sh <postgres|mysql>
 set -e
 DBMS="${1:-}"
 [[ "$DBMS" == postgres || "$DBMS" == mysql ]] || { echo "Usage: $0 <postgres|mysql>"; exit 1; }
@@ -59,7 +66,14 @@ THREADS=64
 CRASH_MODE=${CRASH_MODE:-vm}
 APP_TRACE=${APP_TRACE:-1}
 TRACE_LEAD=${TRACE_LEAD:-3}
+REPORT_INTERVAL=${REPORT_INTERVAL:-10}
+POST_LOAD=${POST_LOAD:-}
 [[ "$CRASH_MODE" == vm || "$CRASH_MODE" == app ]] || { echo "CRASH_MODE is vm or app"; exit 1; }
+[[ "$REPORT_INTERVAL" =~ ^[1-9][0-9]*$ ]] || { echo "REPORT_INTERVAL is a whole number of seconds"; exit 1; }
+if [[ -n "$POST_LOAD" ]]; then
+  [[ "$POST_LOAD" =~ ^[1-9][0-9]*$ ]] || { echo "POST_LOAD is a whole number of seconds"; exit 1; }
+  [[ "$CRASH_MODE" == vm ]] || { echo "POST_LOAD is for CRASH_MODE=vm"; exit 1; }
+fi
 source "$TAUFS_BENCH/scripts/common.sh"
 source "$TAUFS_BENCH/scripts/$DBMS/api.sh"
 set +e   # the api scripts set -e; failures are handled per step below
@@ -252,7 +266,7 @@ case "$DBMS" in
     LOGFILE=mysqld.err
     ;;
 esac
-SB+=(--tables=$TABLE --table-size=$ROWS --rand-type=special --threads=$THREADS --report-interval=10)
+SB+=(--tables=$TABLE --table-size=$ROWS --rand-type=special --threads=$THREADS --report-interval=$REPORT_INTERVAL)
 
 trial() {  # FS FPW crash_after
   local T="$OUT/$LABEL.times" s t b f tp=
@@ -263,7 +277,7 @@ trial() {  # FS FPW crash_after
   restore_filesystem $FS "$IMAGE_KEY" "$BACKUP_DIR" > "$OUT/$LABEL.restore.log" 2>&1 || { fail restore; return 1; }
   DBW=OFF; [[ "$FPW" == on ]] && DBW=ON
   to_vfio || { fail vfio; return 1; }
-  echo "fs=$FS fpw=$FPW crash_after_s=$CRASH_AFTER threads=$THREADS warmup_s=$WARMUP_TIME workload=$WORKLOAD${MAX_WAL_SIZE:+ max_wal_size=$MAX_WAL_SIZE}" > "$T"
+  echo "fs=$FS fpw=$FPW crash_after_s=$CRASH_AFTER threads=$THREADS warmup_s=$WARMUP_TIME workload=$WORKLOAD${MAX_WAL_SIZE:+ max_wal_size=$MAX_WAL_SIZE} report_interval_s=$REPORT_INTERVAL${POST_LOAD:+ post_load_s=$POST_LOAD}" > "$T"
   b=$(boot $FS) || { echo "$b"; fail boot; return 1; }
   echo "$b" | tee -a "$T"
   g mount $FS ~/r2/mount0 > /dev/null || { fail mount; return 1; }
@@ -282,6 +296,7 @@ trial() {  # FS FPW crash_after
   echo "--> load, crash in ${CRASH_AFTER} s $(date -u +%T)"
   g sb load $WORKLOAD "${SB[*]}" --time=$((CRASH_AFTER + 600)) --rand-seed=$((2000 + CRASH_AFTER)) run > /dev/null
   s=$(now)
+  echo "load_start_epoch=$s" >> "$T"
   if [[ -n "$tp" ]]; then
     until_s $((CRASH_AFTER - TRACE_LEAD))
     g trace_on || echo "trace_on failed"
@@ -299,12 +314,26 @@ trial() {  # FS FPW crash_after
   echo "crash_epoch=$t" >> "$T"
   vm_kill   # waits until qemu is gone and vfio has released the device
   echo "--> crashed $(date -u +%T); boot again, mount, DB start"
+  echo "reboot_epoch=$(now)" >> "$T"
   boot $FS > /dev/null || { fail reboot; return 1; }
+  echo "mount_start_epoch=$(now)" >> "$T"
   b=$(g mount $FS ~/r2/mount1) || { echo "$b"; fail "mount after crash"; return 1; }
+  echo "mount_end_epoch=$(now)" >> "$T"
   echo "$b" | tee -a "$T"
+  echo "db_start_epoch=$(now)" >> "$T"
   b=$(db_start "~/r2/$LOGFILE.restart") || { echo "$b"; fail "db start after crash"; return 1; }
+  echo "db_ready_epoch=$(now)" >> "$T"
   echo "db_start_s=$b" | tee -a "$T"
   echo "after_restart $(db_pos)" >> "$T"
+  if [[ -n "$POST_LOAD" ]]; then
+    echo "--> post-restart load ${POST_LOAD} s $(date -u +%T)"
+    echo "postload_start_epoch=$(now)" >> "$T"
+    g sb postload $WORKLOAD "${SB[*]}" --time=$POST_LOAD --rand-seed=$((3000 + CRASH_AFTER)) run > /dev/null
+    wait_marker postload $((POST_LOAD + 600)) || echo "post-restart load: no marker after $((POST_LOAD + 600)) s"
+    echo "postload_end_epoch=$(now)" >> "$T"
+    vm_scp jhlee@localhost:r2/postload.log "$OUT/$LABEL.postload.log" > /dev/null 2>&1
+    echo "postload_rc=$(vm_ssh 'cat ~/r2/postload.done' 2>/dev/null)" >> "$T"
+  fi
   for f in mount1.dmesg "$LOGFILE.restart"; do
     vm_scp "jhlee@localhost:r2/$f" "$OUT/$LABEL.${f//\//_}" > /dev/null 2>&1
   done

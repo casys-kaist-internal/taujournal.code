@@ -47,7 +47,10 @@ def trial(t, m):
     win = [s for s in starts if s >= starts[-1] - 300]
     ivw = [b - a for a, b in zip(win, win[1:])]
     rate = st.mean(dist[-3:]) * 1024 / iv3                      # bytes/s
-    tpss = [float(x) for x in re.findall(r"tps: ([\d.]+)", t.with_name(label + ".sysbench.log").read_text())]
+    rep = [(int(a), float(b)) for a, b in
+           re.findall(r"^\[ (\d+)s \].* tps: ([\d.]+)", t.with_name(label + ".sysbench.log").read_text(), re.M)]
+    tpss = [x for _, x in rep]
+    last60 = [x for s, x in rep if s > rep[-1][0] - 60]          # the last 60 s at any report interval
     rl = t.with_name(label + ".restart.log").read_text(errors="replace")
     rs = lsn(re.search(r"redo starts at (\S+)", rl).group(1).rstrip(","))
     mdone = re.search(r"redo done at (\S+) .*elapsed: ([\d.]+) s", rl)
@@ -58,7 +61,7 @@ def trial(t, m):
     dbs = float(re.search(r"db_start_s=([\d.]+)", tt).group(1))
     mnt = re.search(r"^mount_s=([\d.]+)", tt, re.M)            # the mount after a system crash
     atk = int(re.search(r"before_crash .*wal_since_redo=(\d+)", tt).group(1))
-    tps = st.mean(tpss[-6:])
+    tps = st.mean(last60)
     load = replayed / rate
     return dict(cfg=cfg, x=m.group(4), n=len(starts), timed=timed, iv3=iv3,
                 ivw=(st.mean(ivw), min(ivw), max(ivw), len(ivw)), mib=st.mean(dist[-3:]) / 1024,
