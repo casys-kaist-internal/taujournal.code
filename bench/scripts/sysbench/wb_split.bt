@@ -1,0 +1,183 @@
+#!/usr/bin/env bpftrace
+/*
+ * Device writes of the test file system split by kind (Figure 11, 2026-12-03; run_main.sh and
+ * run_tpcc.sh PROFILE=wb, over the measured window only). EXT4_Data (data=journal) and ZFS.
+ * Needs kernel BTF, and zfs.ko's BTF (the zfs probes attach in both modes).
+ *
+ * A template: wb_lib.sh writes the run's copy with WB_JOURNAL_SECTORS replaced by the journal's
+ * sector runs on the disk (ext4: "($s >= a && $s < b) || ..."; zfs: 0).
+ * $1 mode: 1 = ext4 (jbd2 journal), 2 = zfs
+ * $2 dev_t (major << 20 | minor) of the test disk, the whole disk (bio->bi_bdev->bd_disk->part0)
+ * $3 database tasks: 0 = tasks named "postgres", otherwise the mysqld pid
+ * $4 dev_t of the disk's I/O node for block_rq_issue (the hidden multipath path, nvme0c0n1), 0: none
+ *
+ * Maps printed at the end (SIGINT); bytes unless noted:
+ *   @bio_all              every write bio on the disk (submit_bio, so a split or a multipath
+ *                         re-submission is not counted twice)
+ *   @rq_w                 bytes of write requests issued on $4 (block_rq_issue; what the device
+ *                         counter counts at completion)
+ * ext4
+ *   @bio_j                write bios inside the journal's sectors
+ *   @bio_f[ino]           write bios outside it whose first page belongs to a regular file (inode)
+ *   @bio_m                ... to the block device's page cache (file system metadata)
+ *   @bio_x[mode]          ... to anything else (the owner's i_mode; 0: page without a mapping)
+ *   @jl_f[ino]            buffers jbd2 wrote into the journal from regular files (b_size each)
+ *   @jl_m                 ... from metadata buffers
+ *   @jd[type]             journal blocks of a descriptor type, count (1 descriptor, 5 revoke)
+ *   @jc                   commits, count; @jbs the journal block size
+ * zfs (vdev_queue_io, counted only on the first entry, before ZIO_FLAG_DONT_QUEUE (1 << 19) is
+ * set: every physical child write once, before the vdev queue aggregates it; a reissue from the
+ * queue and the aggregate I/O enter again with the flag set: @zreissue, @zagg, not in the kinds)
+ *   @zf[objset, object, copy]   level-0 blocks of plain files
+ *   @zzil[objset, copy]         ZIL blocks (bookmark object 0, level -2)
+ *   @zind[type, copy]           blocks of level >= 1 (indirect), by DMU object type
+ *   @zmeta[type, copy]          other level-0 blocks by DMU object type (8 space map, 10 dnode,
+ *                               11 objset, others: MOS and ZAP objects)
+ *   @zlab                       writes whose logical I/O has no block pointer (labels, uberblocks)
+ *   copy: 0 = the block's first DVA, 1 or 2 = an extra copy (ditto), 9 = no DVA matched
+ * both: what the database wrote (the file system's write_iter return value), by file name with
+ * profile_io.bt's and file_writes.bt's rules (compared as bytes, no string copies: the BPF
+ * stack): 0 log (PG WAL segment: 24 characters from "00000001"; "#ib_redo*"), 1 dwb ("*.dblwr"),
+ * 2 data (PG relation file: name starts with 1-9; "*.ibd"), 3 other
+ *   @db[kind] bytes, @dbn[kind] calls; @dbo[the name's first 8 bytes as an integer] bytes of kind 3
+ */
+
+kfunc:vmlinux:submit_bio
+{
+	$b = args->bio;
+	if (($b->bi_opf & 0xff) == 1 && $b->bi_bdev->bd_disk->part0->bd_dev == $2) {
+		$sz = $b->bi_iter.bi_size;
+		@bio_all = sum($sz);
+		if ($1 == 1) {
+			$s = $b->bi_iter.bi_sector;
+			if (WB_JOURNAL_SECTORS) {
+				@bio_j = sum($sz);
+			} else {
+				$p = $b->bi_io_vec->bv_page;
+				if ($p->compound_head & 1) { $p = (struct page *)($p->compound_head - 1); }
+				$m = $p->mapping;
+				if ($m == 0 || ((uint64)$m & 1)) {
+					@bio_x[0] = sum($sz);
+				} else {
+					$mode = $m->host->i_mode & 0xf000;
+					if ($mode == 0x8000) { @bio_f[$m->host->i_ino] = sum($sz); }
+					else if ($mode == 0x6000) { @bio_m = sum($sz); }
+					else { @bio_x[$mode] = sum($sz); }
+				}
+			}
+		}
+	}
+}
+
+kfunc:vmlinux:jbd2_journal_write_metadata_buffer
+/$1 == 1/
+{
+	$bh = args->jh_in->b_bh;
+	if ($bh->b_bdev->bd_dev == $2) {
+		$h = $bh->b_folio->mapping->host;
+		if (($h->i_mode & 0xf000) == 0x8000) { @jl_f[$h->i_ino] = sum($bh->b_size); }
+		else { @jl_m = sum($bh->b_size); }
+	}
+}
+
+kfunc:vmlinux:jbd2_journal_get_descriptor_buffer
+/$1 == 1 && args->transaction->t_journal->j_dev->bd_dev == $2/
+{
+	@jd[args->type] = count();
+	@jbs = max(args->transaction->t_journal->j_blocksize);
+}
+
+kfunc:vmlinux:jbd2_journal_commit_transaction
+/$1 == 1 && args->journal->j_dev->bd_dev == $2/
+{
+	@jc = count();
+}
+
+kfunc:zfs:vdev_queue_io
+/$1 == 2 && args->zio->io_type == 2 && (args->zio->io_flags & 0x80000) != 0/
+{
+	if (args->zio->io_logical == 0) { @zagg = sum(args->zio->io_size); }
+	else { @zreissue = sum(args->zio->io_size); }
+}
+
+kfunc:zfs:vdev_queue_io
+/$1 == 2 && args->zio->io_type == 2 && (args->zio->io_flags & 0x80000) == 0/
+{
+	$z = args->zio;
+	$sz = $z->io_size;
+	$l = $z->io_logical;
+	if ($l == 0 || $l->io_bp == 0) {
+		@zlab = sum($sz);
+	} else {
+		$bp = $l->io_bp;
+		$off = $z->io_offset;
+		$c = 9;
+		$d0 = ($bp->blk_dva[0].dva_word[1] & 0x7fffffffffffffff) << 9;
+		$d1 = ($bp->blk_dva[1].dva_word[1] & 0x7fffffffffffffff) << 9;
+		$d2 = ($bp->blk_dva[2].dva_word[1] & 0x7fffffffffffffff) << 9;
+		if ($off == $d0 || $off == $d0 + 4194304) { $c = 0; }
+		else if ($off == $d1 || $off == $d1 + 4194304) { $c = 1; }
+		else if ($off == $d2 || $off == $d2 + 4194304) { $c = 2; }
+		$os = $l->io_bookmark.zb_objset;
+		$ob = $l->io_bookmark.zb_object;
+		$lv = $l->io_bookmark.zb_level;
+		$ty = $l->io_prop.zp_type;
+		if ($ob == 0 && $lv == -2) { @zzil[$os, $c] = sum($sz); }
+		else if ($lv > 0) { @zind[$ty, $c] = sum($sz); }
+		else if ($lv == 0 && $ty == 19) { @zf[$os, $ob, $c] = sum($sz); }
+		else { @zmeta[$ty, $c] = sum($sz); }
+	}
+}
+
+tracepoint:block:block_rq_issue
+/$4 != 0 && args->dev == $4 && strcontains(args->rwbs, "W")/
+{
+	@rq_w = sum(args->bytes);
+}
+
+kretfunc:vmlinux:ext4_file_write_iter
+/$1 == 1 && retval > 0 && (($3 == 0 && comm == "postgres") || ($3 != 0 && pid == $3))
+ && args->iocb->ki_filp->f_inode->i_sb->s_bdev->bd_dev == $2/
+{
+	$d = args->iocb->ki_filp->f_path.dentry;
+	$n = $d->d_name.name;
+	$len = $d->d_name.len;
+	$w8 = *(uint64 *)$n;
+	$t = 3;
+	if ($w8 == 0x6f6465725f626923) { $t = 0; }   /* "#ib_redo" */
+	else if ($w8 == 0x3130303030303030 && $len == 24) { $t = 0; }   /* PG WAL segment "00000001..." */
+	else if ($len > 6 && *(uint32 *)($n + $len - 6) == 0x6c62642e && *(uint16 *)($n + $len - 2) == 0x7277) { $t = 1; }   /* ".dblwr" */
+	else if ($len > 4 && *(uint32 *)($n + $len - 4) == 0x6462692e) { $t = 2; }   /* ".ibd" */
+	else if (*(uint8 *)$n >= 49 && *(uint8 *)$n <= 57) { $t = 2; }   /* PG relation file */
+	@db[$t] = sum(retval);
+	@dbn[$t] = count();
+	if ($t == 3) { @dbo[$w8] = sum(retval); }
+}
+
+kretfunc:zfs:zpl_iter_write
+/$1 == 2 && retval > 0 && (($3 == 0 && comm == "postgres") || ($3 != 0 && pid == $3))/
+{
+	$d = args->kiocb->ki_filp->f_path.dentry;
+	$n = $d->d_name.name;
+	$len = $d->d_name.len;
+	$w8 = *(uint64 *)$n;
+	$t = 3;
+	if ($w8 == 0x6f6465725f626923) { $t = 0; }   /* "#ib_redo" */
+	else if ($w8 == 0x3130303030303030 && $len == 24) { $t = 0; }   /* PG WAL segment "00000001..." */
+	else if ($len > 6 && *(uint32 *)($n + $len - 6) == 0x6c62642e && *(uint16 *)($n + $len - 2) == 0x7277) { $t = 1; }   /* ".dblwr" */
+	else if ($len > 4 && *(uint32 *)($n + $len - 4) == 0x6462692e) { $t = 2; }   /* ".ibd" */
+	else if (*(uint8 *)$n >= 49 && *(uint8 *)$n <= 57) { $t = 2; }   /* PG relation file */
+	@db[$t] = sum(retval);
+	@dbn[$t] = count();
+	if ($t == 3) { @dbo[$w8] = sum(retval); }
+}
+
+BEGIN
+{
+	printf("wb_split mode %d disk %d db %d rq-node %d\n", $1, $2, $3, $4);
+}
+
+END
+{
+	printf("wb_split ended\n");
+}

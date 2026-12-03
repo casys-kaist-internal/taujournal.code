@@ -12,6 +12,11 @@
 #            the write began (not a hole, delayed or unwritten); <label>.ow, ow_report.py's
 #            <label>.ow.txt, and the files with their inode numbers (<label>.inodes); ext4 only. TPS
 #            with the tracer on
+#   wb       wb_split.bt (2026-12-03, Figure 11): the test file system's device writes split by
+#            kind over the window (data / log in place, the jbd2 journal area or ZIL, metadata;
+#            the journal's and ZFS metadata's detail), the device counter over the tracer's window
+#            (<label>.wbio), the files at both ends; wb_report.py's <label>.wb.txt and .wb.tsv.
+#            EXT4_Data and ZFS only (sysbench/wb_lib.sh). TPS with the tracer on
 #   m3       MySQL only: micro/m3_phases.bt (+ m3_phases_tau.bt on the tau kernel) on
 #            mysqld, the fsync phases of its table files (>= PROFILE_M3_MIN_BYTES,
 #            1 GiB: the data files, not the 512 MiB redo files; 0 traces all)
@@ -71,6 +76,10 @@ profile_check() {
       for f in $FS_GROUPS; do
         case $f in ext4*) ;; *) echo "❌ PROFILE=ow is for ext4 (ow_share.bt reads ext4's buffer heads), not $f"; return 1 ;; esac
       done
+      ;;
+    wb)
+      source "$TAUFS_BENCH/scripts/sysbench/wb_lib.sh"
+      wb_check || return 1
       ;;
     diag)
       if [[ "$DBMS" == "mysql" ]]; then
@@ -237,6 +246,11 @@ profile_begin() {
     PROF_SAMPLER_PID=$!
   fi
   case "$PROFILE" in
+    wb)
+      local wfilt=0
+      [[ "$DBMS" == "mysql" ]] && wfilt=$MYSQLD_PID
+      wb_start "$o" "$wfilt" || echo "❌ PROFILE=wb: no tracer for $1"
+      ;;
     trace|files|m3|ow)
       local filt=0 devnum btout="$o.bpftrace"
       [[ "$DBMS" == "mysql" ]] && filt=$MYSQLD_PID
@@ -288,6 +302,7 @@ profile_end() {
   if [[ -n "$PROF_BT_PID" ]]; then
     sudo kill -INT "$PROF_BT_PID" 2>/dev/null; wait "$PROF_BT_PID" 2>/dev/null; PROF_BT_PID=
   fi
+  if [[ "$PROFILE" == wb ]]; then wb_stop "$o"; fi
   if [[ "$PROFILE" == r3 ]]; then
     python3 "$TAUFS_BENCH/scripts/costs/r3_calls_report.py" "$R3_CALLS_OUT" > "$R3_CALLS_OUT.txt" 2>&1
   fi

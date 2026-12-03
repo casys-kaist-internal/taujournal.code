@@ -30,6 +30,10 @@
 # 64 terminals (PROFILE_THREADS) under sysbench/ow_share.bt: of the bytes written into
 # the tau files, those onto blocks already mapped written when the write began
 # (<label>.ow, ow_report.py's <label>.ow.txt); ext4 only; results <ts>_prof-ow.
+# PROFILE=wb (2026-12-03, Figure 11, as run_main.sh's): one measurement at 64 terminals under
+# sysbench/wb_split.bt: the test file system's device writes split by kind (sysbench/wb_lib.sh,
+# wb_report.py's <label>.wb.txt/.wb.tsv), pg_stat_io around it (PG); EXT4_Data and ZFS only;
+# results <ts>_prof-wb.
 # Usage: [THREADS_LIST="1 8 16 32 64"] [FS_GROUPS=ext4 FS_FPWON=ext4 FS_FPWOFF=ext4]
 #        [VARIANT=ssd990] [POINT_WARMUP_TIME=60] [PROFILE=files|ow|r3] run_tpcc.sh <postgres|mysql> [warehouses (1100)]
 set -e
@@ -86,11 +90,15 @@ case "$PROFILE" in
     done
     [[ -e /sys/kernel/btf/vmlinux ]] || { echo "❌ PROFILE needs kernel BTF"; exit 1; }
     THREADS_LIST=(${PROFILE_THREADS:-64}); LAST_POINT_RUNS=1 ;;
+  wb)
+    source "$TAUFS_BENCH/scripts/sysbench/wb_lib.sh"
+    wb_check || exit 1
+    THREADS_LIST=(${PROFILE_THREADS:-64}); LAST_POINT_RUNS=1 ;;
   r3)
     command -v bpftrace > /dev/null || { echo "❌ PROFILE=r3 needs bpftrace"; exit 1; }
     [[ -e /sys/kernel/btf/vmlinux || -r "${BPFTRACE_BTF:-}" ]] || { echo "❌ PROFILE=r3 needs kernel BTF or BPFTRACE_BTF"; exit 1; }
     THREADS_LIST=(${PROFILE_THREADS:-64}); LAST_POINT_RUNS=1 ;;
-  *) echo "❌ run_tpcc.sh: PROFILE=files, ow or r3 only"; exit 1 ;;
+  *) echo "❌ run_tpcc.sh: PROFILE=files, ow, wb or r3 only"; exit 1 ;;
 esac
 # Opt-in counters inside the throughput runs (R3_CALLS=1, TAU_MEM=1; the final-kernel
 # list of 2026-11-29): see counters_init in common.sh. Unset or 0, nothing changes.
@@ -112,6 +120,13 @@ log_env "$OUT/env.txt"
 
 # PROFILE=files or ow around the measurement: files_begin <label>, files_end <label>
 files_begin() {
+  if [[ "$PROFILE" == wb ]]; then
+    local wfilt=0
+    [[ "$MODE" == mysql ]] && wfilt=$MYSQLD_PID
+    wb_start "$OUT/$1" "$wfilt" || exit 1
+    [[ "$MODE" != postgres ]] || wb_pg_stat_io begin "$OUT/$1.pg_stat_io" || true
+    return 0
+  fi
   local filt=0 devnum i
   [[ "$MODE" == mysql ]] && filt=$MYSQLD_PID
   devnum=$(( (0x$(stat -c %t "$DEVICE") << 20) | 0x$(stat -c %T "$DEVICE") ))
@@ -133,6 +148,11 @@ files_begin() {
   sleep 2
 }
 files_end() {
+  if [[ "$PROFILE" == wb ]]; then
+    [[ "$MODE" != postgres ]] || wb_pg_stat_io end "$OUT/$1.pg_stat_io" || true
+    wb_stop "$OUT/$1"
+    return 0
+  fi
   sudo kill -INT "$FILES_BT_PID" 2>/dev/null || true
   wait "$FILES_BT_PID" 2>/dev/null || true
   sudo find "$MOUNT_DIR" -xdev -type f -printf '%i %s %p\n' > "$OUT/$1.inodes" 2>/dev/null || true
@@ -208,14 +228,14 @@ for FS in $FS_GROUPS; do
         prev=$TERMINALS
       fi
       echo "--> $LABEL: ${RUNNING_TIME} s $(date -u +%T)"
-      [[ "$PROFILE" != files && "$PROFILE" != ow ]] || files_begin "$LABEL"
+      [[ "$PROFILE" != files && "$PROFILE" != ow && "$PROFILE" != wb ]] || files_begin "$LABEL"
       [[ "$PROFILE" != r3 ]] || r3_mark measure "$LABEL"
       taumem_snap begin "$OUT/${LABEL}.taumem"
       r3c_mark "measure_${LABEL}"
       tpcc_run "$LABEL" true "$RUNNING_TIME" 0 "$FPW"
       r3c_mark "after_${LABEL}"
       taumem_snap end "$OUT/${LABEL}.taumem"
-      [[ "$PROFILE" != files && "$PROFILE" != ow ]] || files_end "$LABEL"
+      [[ "$PROFILE" != files && "$PROFILE" != ow && "$PROFILE" != wb ]] || files_end "$LABEL"
       [[ "$PROFILE" != r3 ]] || { r3_mark after "$LABEL"; r3_end; }
     done
     r3c_stop
