@@ -48,10 +48,13 @@
 # until throughput is back. Each system-crash trial's .times also gets the host's epochs for
 # the series: load_start_epoch, crash_epoch, reboot_epoch, mount_start/end_epoch,
 # db_start_epoch, db_ready_epoch and, with POST_LOAD, postload_start/end_epoch.
+# POST_UNTIL (s after the crash, CRASH_MODE=vm only, instead of POST_LOAD): the post-restart load
+# runs until that many seconds after the kill; its length is set when the DB is ready (none if it
+# was ready later), and .times records post_until_s and the post_load_s it got.
 # Usage: [FS_GROUPS=ext4 FS_FPWON=ext4 FS_FPWOFF=] [CRASH_TIMES="300 304 308"]
 #        [WARMUP_TIME=600] [WORKLOAD=oltp_write_only] [IMAGE_KEY=t16_r32000000]
 #        [CRASH_MODE=vm|app] [APP_TRACE=1] [TRACE_LEAD=3] [MAX_WAL_SIZE=<n>MB|<n>GB]
-#        [REPORT_INTERVAL=10] [POST_LOAD=<s>] run_recovery_vm.sh <postgres|mysql>
+#        [REPORT_INTERVAL=10] [POST_LOAD=<s> | POST_UNTIL=<s>] run_recovery_vm.sh <postgres|mysql>
 set -e
 DBMS="${1:-}"
 [[ "$DBMS" == postgres || "$DBMS" == mysql ]] || { echo "Usage: $0 <postgres|mysql>"; exit 1; }
@@ -68,11 +71,17 @@ APP_TRACE=${APP_TRACE:-1}
 TRACE_LEAD=${TRACE_LEAD:-3}
 REPORT_INTERVAL=${REPORT_INTERVAL:-10}
 POST_LOAD=${POST_LOAD:-}
+POST_UNTIL=${POST_UNTIL:-}
 [[ "$CRASH_MODE" == vm || "$CRASH_MODE" == app ]] || { echo "CRASH_MODE is vm or app"; exit 1; }
 [[ "$REPORT_INTERVAL" =~ ^[1-9][0-9]*$ ]] || { echo "REPORT_INTERVAL is a whole number of seconds"; exit 1; }
 if [[ -n "$POST_LOAD" ]]; then
   [[ "$POST_LOAD" =~ ^[1-9][0-9]*$ ]] || { echo "POST_LOAD is a whole number of seconds"; exit 1; }
   [[ "$CRASH_MODE" == vm ]] || { echo "POST_LOAD is for CRASH_MODE=vm"; exit 1; }
+fi
+if [[ -n "$POST_UNTIL" ]]; then
+  [[ "$POST_UNTIL" =~ ^[1-9][0-9]*$ ]] || { echo "POST_UNTIL is a whole number of seconds"; exit 1; }
+  [[ "$CRASH_MODE" == vm ]] || { echo "POST_UNTIL is for CRASH_MODE=vm"; exit 1; }
+  [[ -z "$POST_LOAD" ]] || { echo "POST_LOAD or POST_UNTIL, not both"; exit 1; }
 fi
 source "$TAUFS_BENCH/scripts/common.sh"
 source "$TAUFS_BENCH/scripts/$DBMS/api.sh"
@@ -269,7 +278,7 @@ esac
 SB+=(--tables=$TABLE --table-size=$ROWS --rand-type=special --threads=$THREADS --report-interval=$REPORT_INTERVAL)
 
 trial() {  # FS FPW crash_after
-  local T="$OUT/$LABEL.times" s t b f tp=
+  local T="$OUT/$LABEL.times" s t b f tp= pl=
   echo "=== $LABEL: restoring ${FS}_${IMAGE_KEY} $(date -u +%T)"
   vm_kill; to_nvme || return 1
   [[ -s "$OUT/device.txt" ]] || echo "device $BDF $DEVICE vwc $(sudo nvme id-ctrl "$DEVICE" 2>/dev/null | awk '/^vwc /{print $3}')" \
@@ -277,7 +286,7 @@ trial() {  # FS FPW crash_after
   restore_filesystem $FS "$IMAGE_KEY" "$BACKUP_DIR" > "$OUT/$LABEL.restore.log" 2>&1 || { fail restore; return 1; }
   DBW=OFF; [[ "$FPW" == on ]] && DBW=ON
   to_vfio || { fail vfio; return 1; }
-  echo "fs=$FS fpw=$FPW crash_after_s=$CRASH_AFTER threads=$THREADS warmup_s=$WARMUP_TIME workload=$WORKLOAD${MAX_WAL_SIZE:+ max_wal_size=$MAX_WAL_SIZE} report_interval_s=$REPORT_INTERVAL${POST_LOAD:+ post_load_s=$POST_LOAD}" > "$T"
+  echo "fs=$FS fpw=$FPW crash_after_s=$CRASH_AFTER threads=$THREADS warmup_s=$WARMUP_TIME workload=$WORKLOAD${MAX_WAL_SIZE:+ max_wal_size=$MAX_WAL_SIZE} report_interval_s=$REPORT_INTERVAL${POST_LOAD:+ post_load_s=$POST_LOAD}${POST_UNTIL:+ post_until_s=$POST_UNTIL}" > "$T"
   b=$(boot $FS) || { echo "$b"; fail boot; return 1; }
   echo "$b" | tee -a "$T"
   g mount $FS ~/r2/mount0 > /dev/null || { fail mount; return 1; }
@@ -325,11 +334,17 @@ trial() {  # FS FPW crash_after
   echo "db_ready_epoch=$(now)" >> "$T"
   echo "db_start_s=$b" | tee -a "$T"
   echo "after_restart $(db_pos)" >> "$T"
-  if [[ -n "$POST_LOAD" ]]; then
-    echo "--> post-restart load ${POST_LOAD} s $(date -u +%T)"
+  pl=$POST_LOAD
+  if [[ -n "$POST_UNTIL" ]]; then   # until POST_UNTIL s after the kill (t)
+    pl=$(awk -v a="$(now)" -v c="$t" -v u="$POST_UNTIL" 'BEGIN {x = int(u - (a - c)); print (x > 0) ? x : 0}')
+    echo "post_until_s=$POST_UNTIL post_load_s=$pl" >> "$T"
+    (( pl > 0 )) || pl=
+  fi
+  if [[ -n "$pl" ]]; then
+    echo "--> post-restart load ${pl} s $(date -u +%T)"
     echo "postload_start_epoch=$(now)" >> "$T"
-    g sb postload $WORKLOAD "${SB[*]}" --time=$POST_LOAD --rand-seed=$((3000 + CRASH_AFTER)) run > /dev/null
-    wait_marker postload $((POST_LOAD + 600)) || echo "post-restart load: no marker after $((POST_LOAD + 600)) s"
+    g sb postload $WORKLOAD "${SB[*]}" --time=$pl --rand-seed=$((3000 + CRASH_AFTER)) run > /dev/null
+    wait_marker postload $((pl + 600)) || echo "post-restart load: no marker after $((pl + 600)) s"
     echo "postload_end_epoch=$(now)" >> "$T"
     vm_scp jhlee@localhost:r2/postload.log "$OUT/$LABEL.postload.log" > /dev/null 2>&1
     echo "postload_rc=$(vm_ssh 'cat ~/r2/postload.done' 2>/dev/null)" >> "$T"
