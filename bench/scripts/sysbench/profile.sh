@@ -302,7 +302,7 @@ profile_end() {
   if [[ -n "$PROF_BT_PID" ]]; then
     sudo kill -INT "$PROF_BT_PID" 2>/dev/null; wait "$PROF_BT_PID" 2>/dev/null; PROF_BT_PID=
   fi
-  if [[ "$PROFILE" == wb ]]; then wb_stop "$o"; fi
+  if [[ "$PROFILE" == wb ]]; then wb_stop "$o" noreport; fi
   if [[ "$PROFILE" == r3 ]]; then
     python3 "$TAUFS_BENCH/scripts/costs/r3_calls_report.py" "$R3_CALLS_OUT" > "$R3_CALLS_OUT.txt" 2>&1
   fi
@@ -324,6 +324,7 @@ profile_end() {
   [[ -n "$PROF_SAMPLER_PID" ]] && { kill "$PROF_SAMPLER_PID" 2>/dev/null; wait "$PROF_SAMPLER_PID" 2>/dev/null; PROF_SAMPLER_PID=; }
   kill "$PROF_MPSTAT_PID" 2>/dev/null; wait "$PROF_MPSTAT_PID" 2>/dev/null
   profile_snapshot end "$o"
+  if [[ "$PROFILE" == wb ]]; then wb_report_run "$o"; fi   # after the counters' end snapshot
   if [[ "$PROFILE" == "walkeep" ]]; then
     local lsn0 lsn1
     lsn0=$(awk '$1 == "begin" && $3 ~ /^lsn=/ {sub("lsn=", "", $3); print $3}' "$o.pgstat")

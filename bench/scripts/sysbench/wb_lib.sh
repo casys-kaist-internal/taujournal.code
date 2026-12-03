@@ -6,7 +6,9 @@
 #   wb_start <out prefix> <db>  ids and journal sectors (<o>.wbinfo), files (<o>.inodes_begin),
 #                               then the tracer (<o>.wb) once every probe is attached; db: 0 for
 #                               PostgreSQL, the mysqld pid for MySQL
-#   wb_stop <out prefix>        the tracer's maps, files (<o>.inodes_end), the report (<o>.wb.txt)
+#   wb_stop <out prefix> [noreport]   the tracer's maps, files (<o>.inodes_end), the report
+#                               (<o>.wb.txt) unless noreport: then wb_report_run once the DB counters'
+#                               end snapshot is written (profile.sh)
 #   wb_pg_stat_io <tag> <file>  pg_stat_io's writes (run_tpcc.sh: q is its psql)
 
 WB_BT="$TAUFS_BENCH/scripts/sysbench/wb_split.bt"
@@ -105,9 +107,11 @@ wb_stop() {
   wait "$WB_BT_PID" 2>/dev/null
   WB_BT_PID=
   wb_inodes "$o.inodes_end"
-  python3 "$WB_REPORT" "$o" > "$o.wb.txt" 2>&1
+  [[ "${2:-}" == noreport ]] || wb_report_run "$o"
   return 0
 }
+
+wb_report_run() { python3 "$WB_REPORT" "$1" > "$1.wb.txt" 2>&1; }
 
 wb_pg_stat_io() {   # same lines as profile.sh's profile_snapshot: tag|backend|object|context|writes|fsyncs
   $PG_BIN/psql -XAt -F '|' -h 127.0.0.1 -p "$PG_PORT" -d tpcc -c "select '$1', backend_type, object, context,
