@@ -66,7 +66,7 @@ def prep(top, case):
     elif op == "sfr":
         ok(libc.sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_ALL), "sync_file_range")
     elif op == "bg":
-        time.sleep(float(os.environ.get("RS_BG_WAIT", "8")))   # journald's commit age is 5 s
+        time.sleep(float(os.environ.get("RS_BG_WAIT", "10")))   # journald commits 2.5-7.5 s after the write (age 5 s)
     else:
         sys.exit(f"unknown case {case}")
     ok(libc.syncfs(fd), "syncfs")

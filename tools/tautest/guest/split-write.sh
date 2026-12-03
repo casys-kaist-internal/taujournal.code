@@ -133,6 +133,7 @@ setup() {
 
 tau_home 0	# T0 and the holes journaled, not written home
 COMMIT_AGE=$(cat "$P/tau_max_commmit_age")
+IDLE=$((COMMIT_AGE * 3 / 2 + 3))	# a background commit is up to 1.5 ages away (the file's own grid)
 for attempt in 1 2 3; do
 	echo "== preparing $FS, case $CASE, attempt $attempt =="
 	WHY=""
@@ -233,8 +234,8 @@ if [ "$CASE" = split-ctl ]; then
 	fsync_only
 	show fsync
 else
-	echo "== idle $((COMMIT_AGE + 2)) s: background commit, tags stay pending =="
-	sleep $((COMMIT_AGE + 2))
+	echo "== idle $IDLE s: background commit, tags stay pending =="
+	sleep $IDLE
 	show idle
 	[ "$(delta jwrite_revoke)" -eq 0 ] ||
 		inconclusive "a revoke block was written while idle: nothing left to tear"

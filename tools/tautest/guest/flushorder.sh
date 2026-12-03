@@ -492,7 +492,7 @@ if case == 'truncate':
     os.ftruncate(fd, 10 * 131072)
     # a background commit, no host log force: the tail passes what it dropped
     os.pwrite(fd, blk(1, 0xF3, 4096), 0)
-    time.sleep(7)
+    time.sleep(10)		# up to 1.5 commit ages (7.5 s) away
     fd2 = os.open(path + '2', os.O_RDWR | 0o40000000)
     for k in range(1, n + 1):
         os.pwrite(fd2, blk(k, 0xF2, 32768), (k - 1) * 32768)

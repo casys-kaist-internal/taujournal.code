@@ -106,8 +106,8 @@ setup() {
 	case "$CASE" in
 	gap)
 		snap
-		echo "== idle $((COMMIT_AGE + 2)) s: background commit takes running_tx =="
-		sleep $((COMMIT_AGE + 2))
+		echo "== idle $IDLE s: background commit takes running_tx =="
+		sleep $IDLE
 		show idle
 		[ "$(delta commits)" -ge 1 ] ||
 			{ WHY="no background commit happened while idle"; return 1; }
@@ -142,6 +142,7 @@ setup() {
 
 tau_home 0	# T1 journaled, not written home
 COMMIT_AGE=$(cat "$P/tau_max_commmit_age")
+IDLE=$((COMMIT_AGE * 3 / 2 + 3))	# a background commit is up to 1.5 ages away (the file's own grid)
 for attempt in 1 2 3; do
 	echo "== preparing $FS, case $CASE, attempt $attempt =="
 	WHY=""
