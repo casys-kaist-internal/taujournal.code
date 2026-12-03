@@ -50,9 +50,11 @@ vm_scp() {
 	scp -P "$SSH_PORT" $SSH_KEY_ARGS -o BatchMode=yes -o StrictHostKeyChecking=no "$@"
 }
 
-# Find the qemu process. Match the command line start, otherwise the pattern
-# also matches the shell running this script and you end up killing yourself.
-vm_pid() { pgrep -f '^qemu-system-x86_64 ' | head -1; }
+# Find our qemu process. Match the command line start, otherwise the pattern
+# also matches the shell running this script and you end up killing yourself;
+# and our ssh port: killtest's guests have the same argv[0], and without the
+# port vm_crash and vm_kill killed 30 of them (2026-12-04).
+vm_pid() { pgrep -f "^qemu-system-x86_64 .*hostfwd=tcp::$SSH_PORT-:22" | head -1; }
 
 vm_is_up() { vm_ssh true >/dev/null 2>&1; }
 
