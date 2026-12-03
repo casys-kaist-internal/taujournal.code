@@ -3,8 +3,8 @@
 
 Usage: wb_report.py <out prefix>   (the measurement's label path, e.g. <run dir>/<label>)
 Reads <o>.wb (wb_split.bt's maps), <o>.wbinfo, <o>.inodes_begin/_end, <o>.wbtime, the device and DB
-counters (<o>.io; sysbench: <o>.pg_stat_io, <o>.pgstat, <o>.my_status; TPC-C: <o>.io's Innodb_*
-lines and <o>.pg_stat_io from wb_lib.sh), the throughput (sysbench <o>.log and the block's
+counters (<o>.io, with Innodb_* for MySQL; sysbench: <o>.pg_stat_io, <o>.pgstat, <o>.my_status for
+what <o>.io lacks; TPC-C: <o>.pg_stat_io from wb_lib.sh), the throughput (sysbench <o>.log and the block's
 _warmup.log; TPC-C the BenchBase results and the district snapshots).
 Writes the report to stdout and <o>.wb.tsv (one row per item, for the paper side).
 
@@ -173,10 +173,14 @@ for src in (read(o + '.io'), read(o + '.pgstat')):
         if f and f[0] in ('begin', 'end'):
             for k, v in re.findall(r'(\w+)=(\d+)', line):
                 kv.setdefault(k, {})[f[0]] = int(v)
+# <o>.my_status only for counters <o>.io lacks: its snapshots are taken before the tracer starts and
+# after it stops, and InnoDB flushes while idle in between (12-04: 2.4-2.7 GB of pages before the
+# measurement, 0.5-0.7 GB after), so <o>.io's Innodb_* (the device counter's own snapshots) are the
+# ones that match the device bytes in the ratio
 for line in read(o + '.my_status').splitlines():
     f = line.split()
     if len(f) == 3 and f[0] in ('begin', 'end') and f[2].isdigit():
-        kv.setdefault(f[1], {})[f[0]] = int(f[2])
+        kv.setdefault(f[1], {}).setdefault(f[0], int(f[2]))
 
 
 def delta(k):
