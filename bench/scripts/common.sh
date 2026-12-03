@@ -54,6 +54,17 @@ bt_for_kernel() {
   fi && echo "$2"
 }
 
+# ow_bt <copy.bt>: sysbench/ow_share.bt (the overwrite share of the data writes) for the running kernel, written
+# to <copy.bt> (kept with the results) and printed: on the tau kernel it counts tau files only; elsewhere its
+# TAU_ONLY lines go and every file of the device counts
+ow_bt() {
+  if [[ $(uname -r) == *tjournal* ]]; then
+    cp "$TAUFS_BENCH/scripts/sysbench/ow_share.bt" "$1"
+  else
+    grep -v '// TAU_ONLY' "$TAUFS_BENCH/scripts/sysbench/ow_share.bt" > "$1"
+  fi && echo "$1"
+}
+
 do_mkfs() {
   local FS=$1
   local DEVICE=$2

@@ -77,6 +77,10 @@
 #        or 3 s, until the tool exits: <run>.perf.data). M3_IO=1 (opt-in, with M3_TRACE=1, either
 #        kernel): m3_io.bt instead, the bios and requests per fdatasync. M3_OFFCPU, M3_CPU and
 #        M3_IO exclude each other (m3_cpu_report.py tables; final_tau/full/PLAN_m3cpu_t1.md)
+#        OW_TRACE=1 (opt-in, 2026-12-03, ext4 configurations): sysbench/ow_share.bt over each whole run
+#        (attached before the tool starts): <run>.ow, ow_report.py's <run>.ow.txt, the share of the bytes
+#        written onto blocks already mapped written (on the tau kernel, of tau files only). The check of the
+#        overwrite-share counter: overwrite 1, append, prealloc and hole 0 (final_tau/fin owcheck)
 set -e
 [ -n "$TAUFS_ENV_SOURCED" ] || { echo "Do source set_env.sh first."; exit 1; }
 source "$TAUFS_BENCH/scripts/common.sh"
@@ -235,6 +239,10 @@ for v in M3_CPU M3_IO M3_PERF; do
 done
 if (( M3_CPU + M3_IO + M3_OFFCPU > 1 )); then echo "❌ M3_OFFCPU, M3_CPU and M3_IO exclude each other"; exit 1; fi
 if (( M3_CPU + M3_IO )) && [[ ${M3_TRACE:-0} != 1 ]]; then echo "❌ M3_CPU and M3_IO need M3_TRACE=1"; exit 1; fi
+if [[ ${OW_TRACE:-0} == 1 ]]; then   # ow_share.bt reads ext4's buffer heads
+  command -v bpftrace > /dev/null || { echo "❌ OW_TRACE=1 needs bpftrace"; exit 1; }
+  for c in $CONFIGS; do [[ $c == *EXT4* ]] || { echo "❌ OW_TRACE=1 is for ext4 configurations, not $c"; exit 1; }; done
+fi
 if [[ $M3_PERF == 1 ]]; then
   [[ $M3_CPU == 1 ]] || { echo "❌ M3_PERF=1 needs M3_CPU=1"; exit 1; }
   PERF_BIN=${PERF_BIN:-$HOME/codes/linux-6.8.0plus-build/tools/perf/perf}
@@ -261,6 +269,10 @@ RESULT_DIR=$TAU_RESULTS/micro/$(date +%Y%m%d_%H%M%S)_fio_$TAG
 mkdir -p "$RESULT_DIR/runs"
 cp "$0" "$HERE/tau_preload.c" "$HERE/atomicw.c" "$HERE/fio_report.py" "$HERE/m3_phases.bt" "$HERE/m3_phases_tau.bt" \
   "$HERE/m3_report.py" "$RESULT_DIR/"
+if [[ ${OW_TRACE:-0} == 1 ]]; then   # the overwrite-share tracer for this kernel (tau files only on the tau kernel)
+  OW_BT=$(ow_bt "$RESULT_DIR/ow_share.kernel.bt")
+  cp "$TAUFS_BENCH/scripts/sysbench/ow_report.py" "$RESULT_DIR/"
+fi
 # the tracer for this kernel: XFS's probes move to vmlinux on the tau kernel,
 # which also gets the tau phases (functions that exist only there)
 if [[ "${M3_TRACE:-0}" == 1 ]]; then
@@ -287,7 +299,7 @@ log_env "$RESULT_DIR/env.txt"
   sysctl vm.dirty_ratio vm.dirty_background_ratio vm.dirty_bytes vm.dirty_background_bytes \
     vm.dirty_expire_centisecs vm.dirty_writeback_centisecs
   echo "zfs_arc_max: $(cat /sys/module/zfs/parameters/zfs_arc_max 2>/dev/null)"
-  echo "TOOL=$TOOL CONFIGS=$CONFIGS EXPS=$EXPS OPS=$OPS THREADS_LIST=$THREADS_LIST FILES_LIST=$FILES_LIST REPS=$REPS REPS_TOP=$REPS_TOP RAMP=$RAMP WARMUP_GIB=$WARMUP_GIB WARMUP_GIB_T=\"$WARMUP_GIB_T\" WARMUP_MAX=$WARMUP_MAX RUNTIME=$RUNTIME TOTAL_GB=$TOTAL_GB SETTLE=$SETTLE FSYNC_N=$FSYNC_N FIRST_MODE=$FIRST_MODE FRESH_PER=$FRESH_PER TAU_JOURNAL_GB=$TAU_JOURNAL_GB BW_LOG=$BW_LOG TOP_T=$TOP_T ZONED_CONFIGS=$ZONED_CONFIGS ZONED_DIST=$ZONED_DIST R1_FILES=$R1_FILES R1_OPEN=$R1_OPEN R1_FSYNC_N=$R1_FSYNC_N M3_TRACE=${M3_TRACE:-0}"
+  echo "TOOL=$TOOL CONFIGS=$CONFIGS EXPS=$EXPS OPS=$OPS THREADS_LIST=$THREADS_LIST FILES_LIST=$FILES_LIST REPS=$REPS REPS_TOP=$REPS_TOP RAMP=$RAMP WARMUP_GIB=$WARMUP_GIB WARMUP_GIB_T=\"$WARMUP_GIB_T\" WARMUP_MAX=$WARMUP_MAX RUNTIME=$RUNTIME TOTAL_GB=$TOTAL_GB SETTLE=$SETTLE FSYNC_N=$FSYNC_N FIRST_MODE=$FIRST_MODE FRESH_PER=$FRESH_PER TAU_JOURNAL_GB=$TAU_JOURNAL_GB BW_LOG=$BW_LOG TOP_T=$TOP_T ZONED_CONFIGS=$ZONED_CONFIGS ZONED_DIST=$ZONED_DIST R1_FILES=$R1_FILES R1_OPEN=$R1_OPEN R1_FSYNC_N=$R1_FSYNC_N M3_TRACE=${M3_TRACE:-0} OW_TRACE=${OW_TRACE:-0}"
 } >> "$RESULT_DIR/env.txt"
 (( ! TAU_USAGE )) || echo "TAU_USAGE=1: tau runs sample tau_journal_usage every second (<run>.jusage)" >> "$RESULT_DIR/env.txt"
 (( ! TAU_PROBES )) || echo "TAU_PROBES=1: the tau probe counters ($(ls /sys/module/tau_journal/parameters 2> /dev/null | grep -c '^tau_probe_') on this kernel) at each run's start and after its umount (<run>.probes)" >> "$RESULT_DIR/env.txt"
@@ -559,6 +571,14 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
     sleep 1
   fi
   rm -f "$out.probes"; probes_snap begin "$out.probes"
+  local owp=""
+  if [[ ${OW_TRACE:-0} == 1 ]]; then   # the whole run: attached before the tool starts
+    rm -f "$out.ow" "$out.ow.txt"
+    sudo env BPFTRACE_MAX_MAP_KEYS=100000 bpftrace "$OW_BT" "$DEVT" > "$out.ow" 2>&1 &
+    owp=$!
+    for (( i = 0; i < 60; i++ )); do grep -q '^Attaching' "$out.ow" 2>/dev/null && break; sleep 1; done
+    sleep 1
+  fi
   d0=$(devstat); t0=$(date +%s.%N)
   if [[ $TOOL == atomicw ]]; then
     aw_args "$cfg" "$JOB" "$out" "$9"
@@ -617,9 +637,11 @@ run_fio() {  # <config> <exp> <op> <threads> <files> <fdatasync n> <dist> <rep> 
   wait "$pid"
   [[ -z $trp ]] || sudo kill -INT "$trp" 2>/dev/null || true
   [[ -z $perfp ]] || sudo kill -INT "$perfp" 2>/dev/null || true
+  [[ -z $owp ]] || sudo kill -INT "$owp" 2>/dev/null || true
   t1=$(date +%s.%N); d1=$(devstat)
   if (( memo )); then r1_mem end "$out"; sudo kill -INT "$tcpid" 2>/dev/null || true; fi
   wait
+  [[ -z $owp ]] || python3 "$TAUFS_BENCH/scripts/sysbench/ow_report.py" "$out.ow" > "$out.ow.txt" 2>&1 || true
   sync -f "${10}"
   fs_umount "$cfg"
   t2=$(date +%s.%N); d2=$(devstat)

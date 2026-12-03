@@ -1,0 +1,113 @@
+#!/usr/bin/env bpftrace
+/*
+ * The overwrite share of a database's data writes (§6.3 tab:overwrite-share; the user's definition of
+ * 2026-12-03, Tau: Paper's answer): of the bytes written into the tau files of the test device, those whose
+ * block was already mapped *written* when the write began. Run by run_main.sh / run_tpcc.sh PROFILE=ow over
+ * the measured window, and by run_fio.sh OW_TRACE=1 over each run (the counter's check). ext4 only.
+ *
+ * Probes: the return of the buffered write's per-page mapping step, once per page: __block_write_begin_int()
+ * (on the tau kernel a tau file's write_begin is tau's, inlined in ext4_da_write_begin: __block_write_begin()
+ * with ext4_da_get_block_prep(), then tau's get_write_access) or ext4_block_write_begin() (ext4's own copy of
+ * it, which ext4's write_begin uses for other files when CONFIG_FS_ENCRYPTION=y, as on base+ and final2). A
+ * write goes through one of the two. 6.8's ext4 has no large folios: a call covers at most 4 KiB, one block.
+ * (ext4_da_write_begin's own return cannot be read: the 6.8 verifier refuses its struct page ** argument.) By
+ * the return the block's mapping has been looked up (get_block runs for a buffer that was not mapped yet), and
+ * its buffer says what the block was when the write began:
+ *   0 written    mapped, and none of the bits below
+ *   1 new        BH_New: this write_begin made the mapping (a hole, or past EOF: delayed allocation)
+ *   2 delayed    BH_Delay without BH_New: a delayed block an earlier write made, not allocated yet
+ *   3 unwritten  BH_Unwritten: allocated but never written (fallocate, or allocated and not written yet);
+ *                ext4_da_get_block_prep() also sets New on it, so it is tested first
+ *   4 unmapped   no BH_Mapped after write_begin (none expected)
+ *   5 nobh       no buffers on the folio (none expected)
+ *   6 multi      a folio with more than one buffer (blocks < 4 KiB or a large folio; none expected)
+ * 1-3 change the file mapping; 4-6 cannot be told and the report flags any.
+ * Bytes: the call's len, the part of the write in that folio (bytes a short copy then drops count anyway).
+ * Files: on the tau kernel the lines marked TAU_ONLY keep tau files only (ext4_inode_info.i_tau set:
+ * PostgreSQL relation main forks, MySQL's tablespaces; WAL, redo, FSM/VM are not tau files); ow_bt (common.sh)
+ * drops those lines on a kernel without tau, where every regular file of the device counts.
+ *
+ * $1  dev_t of the test device (major << 20 | minor)
+ * Output at exit: @b[ino, class] bytes, @n[ino, class] calls, @name[ino] the file's name at its first write
+ * (ext4_file_write_iter, once per inode).
+ */
+
+kretfunc:vmlinux:__block_write_begin_int
+/retval == 0/
+{
+	$inode = (struct inode *)args.folio->mapping->host;
+	$sb = (struct super_block *)$inode->i_sb;
+	if ($sb->s_dev == (uint32)$1) {
+	$ei = (struct ext4_inode_info *)((uint64)$inode - offsetof(struct ext4_inode_info, vfs_inode));	// TAU_ONLY
+	if ($ei->i_tau != 0) {	// TAU_ONLY
+	$ino = $inode->i_ino;
+	$bh = (struct buffer_head *)args.folio->private;
+	$len = (uint64)args.len;
+	$c = 0;
+	if ($bh == 0) {
+		$c = 5;
+	} else if ($bh->b_this_page != $bh) {
+		$c = 6;
+	} else {
+		$s = $bh->b_state;
+		if (($s & (1 << 4)) == 0) { $c = 4; }		/* BH_Mapped */
+		else if ($s & (1 << 11)) { $c = 3; }		/* BH_Unwritten */
+		else if ($s & (1 << 5)) { $c = 1; }		/* BH_New */
+		else if ($s & (1 << 8)) { $c = 2; }		/* BH_Delay */
+	}
+	@b[$ino, $c] = sum($len);
+	@n[$ino, $c] = count();
+	}	// TAU_ONLY
+	}
+}
+
+/* the same for ext4's own copy (bpftrace takes no attach points with different arguments in one probe) */
+kretfunc:vmlinux:ext4_block_write_begin
+/retval == 0/
+{
+	$inode = (struct inode *)args.folio->mapping->host;
+	$sb = (struct super_block *)$inode->i_sb;
+	if ($sb->s_dev == (uint32)$1) {
+	$ei = (struct ext4_inode_info *)((uint64)$inode - offsetof(struct ext4_inode_info, vfs_inode));	// TAU_ONLY
+	if ($ei->i_tau != 0) {	// TAU_ONLY
+	$ino = $inode->i_ino;
+	$bh = (struct buffer_head *)args.folio->private;
+	$len = (uint64)args.len;
+	$c = 0;
+	if ($bh == 0) {
+		$c = 5;
+	} else if ($bh->b_this_page != $bh) {
+		$c = 6;
+	} else {
+		$s = $bh->b_state;
+		if (($s & (1 << 4)) == 0) { $c = 4; }		/* BH_Mapped */
+		else if ($s & (1 << 11)) { $c = 3; }		/* BH_Unwritten */
+		else if ($s & (1 << 5)) { $c = 1; }		/* BH_New */
+		else if ($s & (1 << 8)) { $c = 2; }		/* BH_Delay */
+	}
+	@b[$ino, $c] = sum($len);
+	@n[$ino, $c] = count();
+	}	// TAU_ONLY
+	}
+}
+
+/* the file's name, once per inode of the device (the same files), for the report's kinds */
+kfunc:vmlinux:ext4_file_write_iter
+{
+	$f = (struct file *)args.iocb->ki_filp;
+	$inode = (struct inode *)$f->f_inode;
+	$sb = (struct super_block *)$inode->i_sb;
+	if ($sb->s_dev == (uint32)$1 && @named[$inode->i_ino] == 0) {
+	$ei = (struct ext4_inode_info *)((uint64)$inode - offsetof(struct ext4_inode_info, vfs_inode));	// TAU_ONLY
+	if ($ei->i_tau != 0) {	// TAU_ONLY
+	@named[$inode->i_ino] = 1;
+	$d = (struct dentry *)$f->f_path.dentry;
+	@name[$inode->i_ino] = str($d->d_name.name);
+	}	// TAU_ONLY
+	}
+}
+
+END
+{
+	clear(@named);
+}

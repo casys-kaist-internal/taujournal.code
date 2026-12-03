@@ -26,8 +26,12 @@
 # phases warmup / measure / after in <block>.r3calls.marks, the count per phase
 # by costs/r3_calls_report.py in <block>.r3calls.txt. A counting run, not a
 # throughput run (NOT_THROUGHPUT); results <ts>_prof-r3, left out of SUMMARY.md.
+# PROFILE=ow (2026-12-03, §6.3 tab:overwrite-share, as run_main.sh's): one measurement at
+# 64 terminals (PROFILE_THREADS) under sysbench/ow_share.bt: of the bytes written into
+# the tau files, those onto blocks already mapped written when the write began
+# (<label>.ow, ow_report.py's <label>.ow.txt); ext4 only; results <ts>_prof-ow.
 # Usage: [THREADS_LIST="1 8 16 32 64"] [FS_GROUPS=ext4 FS_FPWON=ext4 FS_FPWOFF=ext4]
-#        [VARIANT=ssd990] [POINT_WARMUP_TIME=60] [PROFILE=files|r3] run_tpcc.sh <postgres|mysql> [warehouses (1100)]
+#        [VARIANT=ssd990] [POINT_WARMUP_TIME=60] [PROFILE=files|ow|r3] run_tpcc.sh <postgres|mysql> [warehouses (1100)]
 set -e
 MODE="$1"
 WH="${2:-1100}"
@@ -76,11 +80,17 @@ case "$PROFILE" in
     done
     [[ -e /sys/kernel/btf/vmlinux ]] || { echo "❌ PROFILE needs kernel BTF"; exit 1; }
     THREADS_LIST=(${PROFILE_THREADS:-64}); LAST_POINT_RUNS=1 ;;
+  ow)
+    for FS in $FS_GROUPS; do
+      case $FS in ext4*) ;; *) echo "❌ PROFILE=ow is for ext4, not $FS"; exit 1 ;; esac
+    done
+    [[ -e /sys/kernel/btf/vmlinux ]] || { echo "❌ PROFILE needs kernel BTF"; exit 1; }
+    THREADS_LIST=(${PROFILE_THREADS:-64}); LAST_POINT_RUNS=1 ;;
   r3)
     command -v bpftrace > /dev/null || { echo "❌ PROFILE=r3 needs bpftrace"; exit 1; }
     [[ -e /sys/kernel/btf/vmlinux || -r "${BPFTRACE_BTF:-}" ]] || { echo "❌ PROFILE=r3 needs kernel BTF or BPFTRACE_BTF"; exit 1; }
     THREADS_LIST=(${PROFILE_THREADS:-64}); LAST_POINT_RUNS=1 ;;
-  *) echo "❌ run_tpcc.sh: PROFILE=files or r3 only"; exit 1 ;;
+  *) echo "❌ run_tpcc.sh: PROFILE=files, ow or r3 only"; exit 1 ;;
 esac
 # Opt-in counters inside the throughput runs (R3_CALLS=1, TAU_MEM=1; the final-kernel
 # list of 2026-11-29): see counters_init in common.sh. Unset or 0, nothing changes.
@@ -100,18 +110,24 @@ git -C "$TAUFS_BENCH/benchbase" log -1 --format='benchbase %h %cs' > "$OUT/versi
 java -version 2>&1 | head -1 >> "$OUT/versions"
 log_env "$OUT/env.txt"
 
-# PROFILE=files around the measurement: files_begin <label>, files_end <label>
+# PROFILE=files or ow around the measurement: files_begin <label>, files_end <label>
 files_begin() {
   local filt=0 devnum i
   [[ "$MODE" == mysql ]] && filt=$MYSQLD_PID
   devnum=$(( (0x$(stat -c %t "$DEVICE") << 20) | 0x$(stat -c %T "$DEVICE") ))
+  local btout="$OUT/$1.bpftrace"
+  if [[ "$PROFILE" == ow ]]; then   # every write_begin of the tau files, the window only
+    btout="$OUT/$1.ow"
+    sudo env BPFTRACE_MAX_MAP_KEYS=200000 bpftrace "$(ow_bt "$OUT/$1.ow.bt")" "$devnum" > "$btout" 2>&1 &
+  else
   sudo modprobe xfs   # file_writes.bt probes kfunc:xfs (built in on the tau kernel)
   sudo env BPFTRACE_MAX_MAP_KEYS=200000 \
     bpftrace "$(bt_for_kernel "$TAUFS_BENCH/scripts/sysbench/file_writes.bt" "$OUT/$1.files.bt")" \
     "$filt" "$devnum" > "$OUT/$1.bpftrace" 2>&1 &
+  fi
   FILES_BT_PID=$!
   for (( i = 0; i < 60; i++ )); do   # the measurement starts once every probe is attached
-    grep -q "^Attaching" "$OUT/$1.bpftrace" 2>/dev/null && break
+    grep -q "^Attaching" "$btout" 2>/dev/null && break
     sleep 1
   done
   sleep 2
@@ -120,6 +136,8 @@ files_end() {
   sudo kill -INT "$FILES_BT_PID" 2>/dev/null || true
   wait "$FILES_BT_PID" 2>/dev/null || true
   sudo find "$MOUNT_DIR" -xdev -type f -printf '%i %s %p\n' > "$OUT/$1.inodes" 2>/dev/null || true
+  [[ "$PROFILE" != ow ]] \
+    || python3 "$TAUFS_BENCH/scripts/sysbench/ow_report.py" "$OUT/$1.ow" > "$OUT/$1.ow.txt" 2>&1 || true
 }
 
 # PROFILE=r3 (as profile.sh's profile_r3_start / profile_r3_mark / profile_end):
@@ -190,14 +208,14 @@ for FS in $FS_GROUPS; do
         prev=$TERMINALS
       fi
       echo "--> $LABEL: ${RUNNING_TIME} s $(date -u +%T)"
-      [[ "$PROFILE" != files ]] || files_begin "$LABEL"
+      [[ "$PROFILE" != files && "$PROFILE" != ow ]] || files_begin "$LABEL"
       [[ "$PROFILE" != r3 ]] || r3_mark measure "$LABEL"
       taumem_snap begin "$OUT/${LABEL}.taumem"
       r3c_mark "measure_${LABEL}"
       tpcc_run "$LABEL" true "$RUNNING_TIME" 0 "$FPW"
       r3c_mark "after_${LABEL}"
       taumem_snap end "$OUT/${LABEL}.taumem"
-      [[ "$PROFILE" != files ]] || files_end "$LABEL"
+      [[ "$PROFILE" != files && "$PROFILE" != ow ]] || files_end "$LABEL"
       [[ "$PROFILE" != r3 ]] || { r3_mark after "$LABEL"; r3_end; }
     done
     r3c_stop

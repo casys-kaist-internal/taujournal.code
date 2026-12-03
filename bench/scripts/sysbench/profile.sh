@@ -7,6 +7,11 @@
 #   files    file_writes.bt: writes and syncs per file, sync latency per file
 #            type (EVAL_PLAN DB2; ext4 and XFS), and the files of the mount
 #            with their inode numbers at the end (<label>.inodes)
+#   ow       ow_share.bt (2026-12-03, §6.3 tab:overwrite-share): of the bytes written into the tau
+#            files (every file on a kernel without tau), those onto blocks already mapped written when
+#            the write began (not a hole, delayed or unwritten); <label>.ow, ow_report.py's
+#            <label>.ow.txt, and the files with their inode numbers (<label>.inodes); ext4 only. TPS
+#            with the tracer on
 #   m3       MySQL only: micro/m3_phases.bt (+ m3_phases_tau.bt on the tau kernel) on
 #            mysqld, the fsync phases of its table files (>= PROFILE_M3_MIN_BYTES,
 #            1 GiB: the data files, not the 512 MiB redo files; 0 traces all)
@@ -59,6 +64,12 @@ profile_check() {
       local f
       for f in $FS_GROUPS; do
         case $f in zfs*|btrfs) echo "❌ PROFILE=files is for ext4 and xfs, not $f"; return 1 ;; esac
+      done
+      ;;
+    ow)
+      local f
+      for f in $FS_GROUPS; do
+        case $f in ext4*) ;; *) echo "❌ PROFILE=ow is for ext4 (ow_share.bt reads ext4's buffer heads), not $f"; return 1 ;; esac
       done
       ;;
     diag)
@@ -226,8 +237,8 @@ profile_begin() {
     PROF_SAMPLER_PID=$!
   fi
   case "$PROFILE" in
-    trace|files|m3)
-      local filt=0 devnum
+    trace|files|m3|ow)
+      local filt=0 devnum btout="$o.bpftrace"
       [[ "$DBMS" == "mysql" ]] && filt=$MYSQLD_PID
       devnum=$(( (0x$(stat -c %t "$DEVICE") << 20) | 0x$(stat -c %T "$DEVICE") ))
       if [[ "$PROFILE" == trace ]]; then
@@ -238,6 +249,9 @@ profile_begin() {
         [[ "$(uname -r)" == *tjournal* ]] && cat "$TAUFS_BENCH/scripts/micro/m3_phases_tau.bt" >> "$o.m3.bt"
         sudo env BPFTRACE_MAX_MAP_KEYS=100000 bpftrace "$o.m3.bt" "$MYSQLD_PID" "$devnum" \
           "${PROFILE_M3_MIN_BYTES:-1073741824}" > "$o.bpftrace" 2>&1 &
+      elif [[ "$PROFILE" == ow ]]; then   # every write_begin of the tau files, the window only
+        btout="$o.ow"
+        sudo env BPFTRACE_MAX_MAP_KEYS=200000 bpftrace "$(ow_bt "$o.ow.bt")" "$devnum" > "$btout" 2>&1 &
       else
         sudo modprobe xfs   # file_writes.bt probes kfunc:xfs (built in on the tau kernel)
         sudo env BPFTRACE_MAX_MAP_KEYS=200000 bpftrace "$(bt_for_kernel "$PROFILE_FILES_BT" "$o.files.bt")" \
@@ -247,7 +261,7 @@ profile_begin() {
       # start the measurement only once every probe is attached
       local i
       for (( i = 0; i < 60; i++ )); do
-        grep -q "^Attaching" "$o.bpftrace" 2>/dev/null && break
+        grep -q "^Attaching" "$btout" 2>/dev/null && break
         sleep 1
       done
       sleep 2
@@ -277,8 +291,11 @@ profile_end() {
   if [[ "$PROFILE" == r3 ]]; then
     python3 "$TAUFS_BENCH/scripts/costs/r3_calls_report.py" "$R3_CALLS_OUT" > "$R3_CALLS_OUT.txt" 2>&1
   fi
-  if [[ "$PROFILE" == "files" ]]; then
+  if [[ "$PROFILE" == "files" || "$PROFILE" == "ow" ]]; then
     sudo find "$MOUNT_DIR" -xdev -type f -printf '%i %s %p\n' > "$o.inodes" 2>/dev/null
+  fi
+  if [[ "$PROFILE" == "ow" ]]; then
+    python3 "$TAUFS_BENCH/scripts/sysbench/ow_report.py" "$o.ow" > "$o.ow.txt" 2>&1
   fi
   if [[ -n "$PROF_PERF_PID" ]]; then
     wait "$PROF_PERF_PID" 2>/dev/null; PROF_PERF_PID=
