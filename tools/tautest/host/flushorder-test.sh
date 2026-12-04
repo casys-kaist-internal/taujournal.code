@@ -2,7 +2,7 @@
 # Flush order (taudocs/plan.md §10): every crash state a volatile write cache
 # can leave, rebuilt from a dm-log-writes log and recovered (guest/flushorder.sh).
 #   usage: flushorder-test.sh [xfs|ext4|both] [cases, comma list] [fsyncs]
-# cases: append falloc subappend overwrite zero actzero growtrunc growfalloc growzero
+# cases: append falloc subappend overwrite zero zerosync actzero growtrunc growfalloc growzero
 # cpappend cpsub fsoverwrite fscpover
 # reuse unlink truncate mapsplit fsmapsplit mapappend maplog logappend inoreuse
 # (default: all; fs* sync with fsync(2), the rest with fdatasync; the map*
@@ -22,7 +22,9 @@
 # leaves the inode out: fsoverwrite must FAIL; a commit's claims split over map
 # log blocks: mapsplit, fsmapsplit and mapappend must FAIL; the base moved before
 # the map blocks are written: maplog and logappend must FAIL; recovery that does
-# not tell apart the files a mount gave one ino: inoreuse must FAIL).
+# not tell apart the files a mount gave one ino: inoreuse must FAIL; a write into
+# an ext4 zero range the host has not committed, home over the old data: zero must
+# FAIL on ext4).  CONTROL=zero runs only that last one.
 # Loop devices on the guest's /dev/shm: no real disk is written.
 
 set -u
@@ -30,7 +32,7 @@ cd "$(dirname "$0")" || exit 1
 . ./vm.sh
 
 FSLIST=${1:-both}
-CASES=${2:-append,falloc,subappend,overwrite,zero,actzero,growtrunc,growfalloc,growzero,cpappend,cpsub,fsoverwrite,fscpover,reuse,unlink,truncate,mapsplit,fsmapsplit,mapappend,maplog,logappend,inoreuse}
+CASES=${2:-append,falloc,subappend,overwrite,zero,zerosync,actzero,growtrunc,growfalloc,growzero,cpappend,cpsub,fsoverwrite,fscpover,reuse,unlink,truncate,mapsplit,fsmapsplit,mapappend,maplog,logappend,inoreuse}
 N=${3:-24}
 [ "$FSLIST" = both ] && FSLIST="xfs ext4"
 CASES=${CASES//,/ }
@@ -166,6 +168,15 @@ if [ "${CONTROL:-1}" = 1 ]; then
 		*) summary+="$fs inoreuse control SERIAL_IGNORE: did not fail -- the inoreuse case does not see it\n"; rc=1 ;;
 		esac
 	done
+fi
+if [ "${CONTROL:-1}" != 0 ] && [[ " $FSLIST " = *" ext4 "* ]]; then
+	echo; echo "############ ext4 control: zero ranges not marked ############"
+	out=$(vm_ssh "ZERO_NOMARK=1 ~/tautest/guest/flushorder.sh ext4 zero $N" 2>&1)
+	echo "$out"
+	case "$out" in
+	*"RESULT: FAIL"*) summary+="ext4 control (ZERO_NOMARK, zero): FAIL, as it must\n" ;;
+	*) summary+="ext4 zero control ZERO_NOMARK: did not fail -- the zero case does not see it\n"; rc=1 ;;
+	esac
 fi
 vm_kill
 

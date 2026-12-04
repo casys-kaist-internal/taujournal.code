@@ -22,8 +22,9 @@
 #   overwrite  8 KiB pages rewritten in place (no host log force)
 #   zero       8 KiB pages written without tau, then each zeroed
 #              (FALLOC_FL_ZERO_RANGE) and rewritten through tau: ext4 keeps the
-#              blocks, unwritten, and the write goes home over the old data --
-#              old, zero or new, never half (kernel bug.md #83)
+#              blocks, unwritten, over the old data -- old, zero or new, never
+#              half (kernel bug.md #83); ZERO_NOMARK=1 writes them home at once
+#   zerosync   zero without the rewrites: a zeroed page's fdatasync makes it durable
 #   actzero    zero, but each page's zero range made before the file is a tau
 #              file: one file per write, zeroed without tau, then opened with
 #              O_TAU_UNTORN (the activation) and rewritten -- old, zero or new
@@ -123,7 +124,7 @@ cd "$(dirname "$0")" || exit 1
 
 FS=${1:-}; CASE=${2:-}; N=${3:-24}
 case "$FS" in ext4|xfs) ;; *) die "usage: $0 <ext4|xfs> <case> [fsyncs]" ;; esac
-case "$CASE" in append|falloc|subappend|overwrite|zero|actzero|growtrunc|growfalloc|growzero|reuse|unlink|truncate|cpappend|cpsub|fsoverwrite|fscpover|mapsplit|fsmapsplit|mapappend|maplog|logappend|inoreuse) ;; *) die "unknown case '$CASE'" ;; esac
+case "$CASE" in append|falloc|subappend|overwrite|zero|zerosync|actzero|growtrunc|growfalloc|growzero|reuse|unlink|truncate|cpappend|cpsub|fsoverwrite|fscpover|mapsplit|fsmapsplit|mapappend|maplog|logappend|inoreuse) ;; *) die "unknown case '$CASE'" ;; esac
 case "$CASE" in	# a journal of two map blocks: one big write, or the log wrapping
 mapsplit|fsmapsplit|mapappend) GEOM=split ;;
 maplog|logappend) GEOM=log ;;
@@ -170,6 +171,11 @@ if [ -e $P/tau_reuse_flush_only ]; then
 	echo "${REUSE_FLUSH_ONLY:-0}" | sudo tee $P/tau_reuse_flush_only >/dev/null
 elif [ "${REUSE_FLUSH_ONLY:-0}" = 1 ]; then
 	die "no tau_reuse_flush_only in this kernel"
+fi
+if [ -e $P/tau_zero_nomark ]; then
+	echo "${ZERO_NOMARK:-0}" | sudo tee $P/tau_zero_nomark >/dev/null
+elif [ "${ZERO_NOMARK:-0}" = 1 ]; then
+	die "no tau_zero_nomark in this kernel"
 fi
 if [ -e $P/tau_dead_nogate ]; then
 	echo "${DEAD_NOGATE:-0}" | sudo tee $P/tau_dead_nogate >/dev/null
@@ -243,7 +249,7 @@ sudo sh -c "echo 0 > $P/tau_probe_seg_reused" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_maplog_wait" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_maplog_snapshot" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_jwrite_record; echo 0 > $P/tau_probe_record_noflush" 2>/dev/null
-sudo sh -c "echo 0 > $P/tau_probe_home_blocks; echo 0 > $P/tau_probe_zero_sync" 2>/dev/null
+sudo sh -c "echo 0 > $P/tau_probe_home_blocks; echo 0 > $P/tau_probe_zero_sync; echo 0 > $P/tau_probe_zero_mark; echo 0 > $P/tau_probe_zero_jnl" 2>/dev/null
 sudo sh -c "echo 0 > $P/tau_probe_act_fsync; echo 0 > $P/tau_probe_grow_commit" 2>/dev/null
 MNT_DEV=/dev/mapper/fo
 TAU_DEV=$MNT_DEV mkfs_mount "$FS"
@@ -343,7 +349,7 @@ if case == 'maplog':
             time.sleep(gap)	# journald's round writes the map blocks
     mark('end')
     sys.exit()
-if case in ('zero', 'actzero', 'growtrunc', 'growfalloc', 'growzero'):
+if case in ('zero', 'zerosync', 'actzero', 'growtrunc', 'growfalloc', 'growzero'):
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long)
@@ -352,7 +358,7 @@ if case in ('zero', 'actzero', 'growtrunc', 'growfalloc', 'growzero'):
             raise OSError(ctypes.get_errno(), 'fallocate mode %#x' % mode)
     def zero_range(fd, off, length):
         falloc(fd, 0x10, off, length)
-if case == 'zero':		# not tau: home, with no copy in the journal
+if case in ('zero', 'zerosync'):	# not tau: home, with no copy in the journal
     with open(path, 'wb') as f:
         f.write(b''.join(page(j + 1, 0) for j in range(32)))
         f.flush()
@@ -504,9 +510,10 @@ for k in range(1, n + 1):
     if case == 'subappend':
         os.pwrite(fd, bytes([0x40 + k % 60]) * 100, 100 * k)
     else:
-        if case == 'zero':
+        if case in ('zero', 'zerosync'):
             zero_range(fd, (k - 1) * 8192, 8192)
-        os.pwrite(fd, page(k, 1), (k - 1) * 8192)
+        if case != 'zerosync':
+            os.pwrite(fd, page(k, 1), (k - 1) * 8192)
     if pre:
         os.utime(path)		# the timestamps logged now ...
         os.pwrite(pfd, page(k, 2), 0)
@@ -573,6 +580,8 @@ records=$(cat $P/tau_probe_jwrite_record 2>/dev/null)
 noflush=$(cat $P/tau_probe_record_noflush 2>/dev/null)
 homes=$(cat $P/tau_probe_home_blocks 2>/dev/null)
 zsync=$(cat $P/tau_probe_zero_sync 2>/dev/null)
+zmark=$(cat $P/tau_probe_zero_mark 2>/dev/null)
+zjnl=$(cat $P/tau_probe_zero_jnl 2>/dev/null)
 actfs=$(cat $P/tau_probe_act_fsync 2>/dev/null)
 growc=$(cat $P/tau_probe_grow_commit 2>/dev/null)
 sudo umount "$TAU_MNT"
@@ -581,6 +590,7 @@ echo 0 | sudo tee $P/tau_record_fua_only >/dev/null
 [ -e $P/tau_segmap_fua_only ] && echo 0 | sudo tee $P/tau_segmap_fua_only >/dev/null
 [ -e $P/tau_reuse_flush_only ] && echo 0 | sudo tee $P/tau_reuse_flush_only >/dev/null
 [ -e $P/tau_claim_flush ] && echo 0 | sudo tee $P/tau_claim_flush >/dev/null
+[ -e $P/tau_zero_nomark ] && echo 0 | sudo tee $P/tau_zero_nomark >/dev/null
 [ -e $P/tau_dead_nogate ] && echo 0 | sudo tee $P/tau_dead_nogate >/dev/null
 [ -e $P/tau_free_uncond ] && echo 0 | sudo tee $P/tau_free_uncond $P/tau_free_nohold >/dev/null
 [ -e $P/tau_noflush_old_epoch ] && echo 0 | sudo tee $P/tau_noflush_old_epoch $P/tau_noflush_nomark >/dev/null
@@ -614,8 +624,15 @@ case "$CASE" in grow*)
 	echo "== $CASE: grows that committed the running tx first: ${growc:-? (not in this kernel)}, blocks written home: ${homes:-?} ==" ;;
 esac
 if [ "$CASE" = zero ] || [ "$CASE" = actzero ]; then
-	echo "== $CASE: blocks written home: ${homes:-?}, zero ranges that committed the host log: ${zsync:-? (not in this kernel)}, activations made durable first: ${actfs:-? (not in this kernel)} =="
-	if [ "${homes:-0}" -lt $((N * 2)) ]; then
+	echo "== $CASE: blocks written home: ${homes:-?}, zero ranges that committed the host log: ${zsync:-? (not in this kernel)}, marked instead: ${zmark:-? (not in this kernel)}, blocks journaled for a mark: ${zjnl:-?}, activations made durable first: ${actfs:-? (not in this kernel)} =="
+	# ext4's marks journal them while the host log has not the zero range
+	if [ "$FS" = ext4 ] && [ "$CASE" = zero ] && [ -n "$zjnl" ] && [ "${ZERO_NOMARK:-0}" = 0 ]; then
+		if [ "${zjnl:-0}" -lt "$N" ]; then
+			echo "RESULT: INCONCLUSIVE (few rewrites met a zero range not on disk yet)"
+			cleanup
+			exit 3
+		fi
+	elif [ "${homes:-0}" -lt $((N * 2)) ]; then
 		echo "RESULT: INCONCLUSIVE (the rewrites did not go home)"
 		cleanup
 		exit 3
@@ -653,7 +670,7 @@ if [ "$CASE" = reuse ]; then
 		exit 3
 	fi
 fi
-echo "== $FS $CASE: $N fsyncs logged${RECORD_FUA_ONLY:+ (control: records FUA only)}${SEGMAP_FUA_ONLY:+ (control: segment map FUA only)}${REUSE_FLUSH_ONLY:+ (control: reuse without the map write)}${DEAD_NOGATE:+ (control: dead segments back at once)}${FREE_UNCOND:+ (control: unconditional free tags)}${FREE_NOHOLD:+ (control: free not held)}${NOFLUSH_OLD_EPOCH:+ (control: allocation epoch on records without a flush)}${NOFLUSH_NOMARK:+ (control: iclog not marked)}${GATE_TAIL:+ (control: recovery takes the tail of a refused record)}${GATE_FLOOR:+ (control: a refused orphan sets a floor)}${FSYNC_NOINODE:+ (control: fsync(2) without the inode)}${MAPLOG_SPLIT:+ (control: claims split over log blocks)}${MAPLOG_EARLY_BASE:+ (control: the base before the map blocks)}${SERIAL_IGNORE:+ (control: files of one ino not told apart)} =="
+echo "== $FS $CASE: $N fsyncs logged${RECORD_FUA_ONLY:+ (control: records FUA only)}${SEGMAP_FUA_ONLY:+ (control: segment map FUA only)}${REUSE_FLUSH_ONLY:+ (control: reuse without the map write)}${ZERO_NOMARK:+ (control: zero ranges not marked)}${DEAD_NOGATE:+ (control: dead segments back at once)}${FREE_UNCOND:+ (control: unconditional free tags)}${FREE_NOHOLD:+ (control: free not held)}${NOFLUSH_OLD_EPOCH:+ (control: allocation epoch on records without a flush)}${NOFLUSH_NOMARK:+ (control: iclog not marked)}${GATE_TAIL:+ (control: recovery takes the tail of a refused record)}${GATE_FLOOR:+ (control: a refused orphan sets a floor)}${FSYNC_NOINODE:+ (control: fsync(2) without the inode)}${MAPLOG_SPLIT:+ (control: claims split over log blocks)}${MAPLOG_EARLY_BASE:+ (control: the base before the map blocks)}${SERIAL_IGNORE:+ (control: files of one ino not told apart)} =="
 echo "== records: ${records:-?}, of them without a flush: ${noflush:-?} =="
 # recovery-side controls: the mounts below recover the rebuilt disks
 [ -e $P/tau_gate_tail ] && echo "${GATE_TAIL:-0}" | sudo tee $P/tau_gate_tail >/dev/null
@@ -936,7 +953,8 @@ else:
     m, ok = 0, len(data) == 32 * P
     for j in range(32 if ok else 0):
         blk = data[j*P:(j+1)*P]
-        if j < n and blk == page(j + 1, 1) and m == j:
+        new = b'\0' * P if case == 'zerosync' else page(j + 1, 1)
+        if j < n and blk == new and m == j:
             m = j + 1
         elif case == 'zero' and j == m and blk == b'\0' * P:
             pass		# zeroed, its write not there
